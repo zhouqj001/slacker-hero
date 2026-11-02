@@ -26,7 +26,9 @@ vendor/deepseek-harness/
 .vscode/
 .idea/
 .DS_Store
-docs/
+# 方案文档入库：这是唯一记录「为什么这么设计」的地方，丢了比丢代码更贵。
+# 截图除外（ui-shots 约 1.9 MB，随时可重截）。
+docs/ui-shots/
 .tauri-tools-cache/
 .trae/
 .taste-skill/
