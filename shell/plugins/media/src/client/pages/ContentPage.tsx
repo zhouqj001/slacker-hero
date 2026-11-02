@@ -185,8 +185,11 @@ export function ContentPage(props: {
   const [busyId, setBusyId] = useState<string | null>(null)
   /** 正在「现在发」的文章 id（整篇多平台串行执行，可能几十秒）。 */
   const [sendingId, setSendingId] = useState<string | null>(null)
-  /** 「现在发」的结果提示（长期留在页头，直到下次操作覆盖）。 */
-  const [sendNote, setSendNote] = useState<string | null>(null)
+  /**
+   * 「现在发」的结果提示（长期留在页头，直到下次操作覆盖）。
+   * 用 tone 区分成败：一条 12px 的灰字放进页头等于没有反馈，用户会判定「点了没反应」。
+   */
+  const [sendNote, setSendNote] = useState<{ tone: 'ok' | 'bad' | 'info'; lines: string[] } | null>(null)
   /** 正在放大预览的素材（null = 未打开）；点击缩略图打开，点遮罩 / 按 Esc 关闭。 */
   const [preview, setPreview] = useState<AssetItem | null>(null)
   /** 正在阅读预览的文章行（null = 未打开）；点「预览」打开，点浮层外 / 按 Esc 关闭。 */
@@ -677,44 +680,64 @@ export function ContentPage(props: {
   /**
    * 「现在发」：对这篇文章的每条可执行计划立刻跑一次 `plan/run`。
    *
-   * 语义和定时调度器到点做的那件事完全相同，只是不等排期：
-   * - `full` 档（头条 + 全自动开关）：程序自己点「预览并发布」并核对作品列表；
-   * - `semi` 档（知乎 / 小红书 / 微信）：程序把标题正文配图填进编辑器，**浏览器窗口
-   *   留在前台**，最后那一下你点；
-   * - `draft` 档（抖音）：只给可粘贴的草稿包。
+   * 语义和定时调度器到点做的那件事基本相同，两处不同：
+   * - 不等排期，立刻执行；
+   * - 带 `force`，允许重跑 `degraded` / `failed` 的计划。调度器不会这么做（否则会反复重发），
+   *   但人主动点了按钮就是一次明确授权 —— 半自动填完稿没等到确认的计划正是靠这里二次重试。
    *
-   * 多平台串行：一条失败不影响其余（每个平台各自拉浏览器，并发会抢同一个上下文池）。
+   * 能力三档：`full` 自己点发布并核对；`semi` 把稿子填进编辑器、浏览器留在前台等人点；
+   * `draft` 只给草稿包。多平台串行：一条失败不影响其余（并发会抢同一个浏览器上下文池）。
    */
   const publishNow = useCallback(async (row: ContentRow) => {
-    // 已发 / 已跳过的计划不再重跑：runPlanCore 不校验计划状态，重复调就是重复发文
+    // 已发 / 已跳过的不再重跑：runPlanCore 对 published 直接拒绝，重复调就是重复发文
     const targets = row.plans.filter(p => p.state !== 'published' && p.state !== 'skipped')
     if (targets.length === 0) {
-      setSendNote(row.plans.length === 0
-        ? '这篇还没有发布计划：先点上面的平台标签新建一条（选平台 + 账号）'
-        : '这篇的计划都已发布或已跳过，如需重发请先新建一条计划')
+      setSendNote({
+        tone: 'info',
+        lines: [row.plans.length === 0
+          ? '这篇还没有发布计划：先点上面的平台标签新建一条（选平台 + 账号）'
+          : '这篇的计划都已发布或已跳过，如需重发请先新建一条计划'],
+      })
       return
     }
     setSendingId(row.article.id)
-    setSendNote(null)
-    const msgs: string[] = []
+    // 立刻给一条可见反馈：拉浏览器 + 填稿要几十秒，期间界面必须显示「正在进行」，
+    // 否则用户会以为按钮坏了，连点几次 = 重复发文。
+    setSendNote({
+      tone: 'info',
+      lines: [`正在执行 ${targets.length} 条发布计划（${targets.map(p => PLATFORM_LABEL[p.platform] ?? p.platform).join('、')}），首次会拉起浏览器，请稍候…`],
+    })
+    const lines: string[] = []
+    let failed = 0
+    let manual = 0
     try {
       for (const p of targets) {
         const label = PLATFORM_LABEL[p.platform] ?? p.platform
         try {
-          const data = await apiPost<{ state: string }>('/api/media/plan/run', { planId: p.id })
-          msgs.push(data.state === 'published'
-            ? `${label}：已发布`
-            : data.state === 'awaiting-manual'
-              ? `${label}：已填好稿，请在浏览器窗口里点「发布」`
-              : `${label}：没能自动填稿，草稿包已备好（动态流里可复制粘贴）`)
+          const data = await apiPost<{ state: string }>('/api/media/plan/run', { planId: p.id, force: true })
+          if (data.state === 'published') {
+            lines.push(`${label}：已发布`)
+          } else if (data.state === 'awaiting-manual') {
+            manual++
+            lines.push(`${label}：稿子已填进平台编辑器，浏览器窗口留在前台 —— 请你点最后一下「${p.platform === 'wechat' ? '发表' : '发布'}」`)
+          } else {
+            manual++
+            lines.push(`${label}：没能自动填稿，草稿包已备好（动态流里可复制粘贴）`)
+          }
         } catch (e) {
-          msgs.push(`${label}：${e instanceof Error ? e.message : String(e)}`)
+          failed++
+          lines.push(`${label}：失败 —— ${e instanceof Error ? e.message : String(e)}`)
         }
       }
-      setSendNote(msgs.join('；'))
-      await load()
     } finally {
+      setSendNote({ tone: failed > 0 ? 'bad' : manual > 0 ? 'info' : 'ok', lines })
       setSendingId(null)
+    }
+    // 结果条已经落下，再刷新列表让计划状态/标签跟着更新；刷新失败不该抹掉刚显示的结论
+    try {
+      await load()
+    } catch {
+      /* 保留上面的结果条 */
     }
   }, [load])
 
@@ -882,7 +905,26 @@ export function ContentPage(props: {
         </div>
       </div>
 
-      {sendNote && <div className={s.tiny} style={{ marginBottom: 6 }}>{sendNote}</div>}
+      {sendNote && (
+        <div
+          className={`${s.noticeBar} ${sendNote.tone === 'ok' ? s.noticeBarOk : sendNote.tone === 'bad' ? s.noticeBarBad : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className={s.noticeBody}>
+            {sendNote.lines.map((line, i) => <div key={i}>{line}</div>)}
+          </div>
+          <button
+            className={s.noticeClose}
+            type="button"
+            aria-label="关闭提示"
+            title="关闭"
+            onClick={() => setSendNote(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <div className={s.tabChips}>
         {([

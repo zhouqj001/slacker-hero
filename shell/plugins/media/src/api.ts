@@ -18,6 +18,7 @@ import {
   type MediaDomain,
 } from './domain.ts'
 import type { MediaConfig } from './config.ts'
+import { gatePlanRun } from './plan-policy.ts'
 import {
   buildArticlePrompts,
   buildDispatchPrompts,
@@ -585,6 +586,18 @@ export interface RunPlanResult {
   data?: unknown
 }
 
+/** runPlanCore 的执行许可。 */
+export interface RunPlanOptions {
+  /**
+   * 人在界面上主动点「现在发」时为 true：允许重跑 `degraded` / `failed` / `publishing`
+   * （上次失败、上次卡在填稿、上次半自动等人点）的计划。
+   *
+   * 定时调度器**永不**传 force —— 它只该发已经审核通过的到点计划，
+   * 否则一条降级计划会被每轮轮询反复重发。
+   */
+  force?: boolean
+}
+
 /**
  * 执行一个已审核通过的计划：登录校验 → adapter.publish → 记账/落盘。
  * 语义与原 plan/run 路由完全一致（LOGIN_EXPIRED 回 approved，其它失败转 degraded）。
@@ -593,13 +606,16 @@ export async function runPlanCore(
   domain: MediaDomain,
   config: MediaConfig,
   planId: string,
+  options: RunPlanOptions = {},
 ): Promise<RunPlanResult> {
   const plan = planId ? domain.table('plan').get(planId) : undefined
   if (!plan) {
     return { ok: false, status: 404, code: 'PLAN_NOT_FOUND', message: `计划 ${planId} 不存在` }
   }
-  if (plan.state !== 'approved') {
-    return { ok: false, status: 409, code: 'PLAN_NOT_APPROVED', message: `计划状态为 ${plan.state}，需先审核通过才能发布` }
+  // 已发布的不许重跑、非 approved 的不许跑、人工 force 时可重跑失败/降级/卡住的 —— 判定见 plan-policy
+  const gate = gatePlanRun(plan.state, options.force === true)
+  if (!gate.ok) {
+    return { ok: false, status: 409, code: gate.code, message: gate.message }
   }
   // 待排槽（还没选文章）绝不能发：明确拒绝，不静默跳过、不替它随便挑一篇文章
   if (plan.articleId === null) {
@@ -2889,16 +2905,17 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
 
   // ---------------------------------------------------------- plan/run
   /**
-   * POST /api/media/plan/run — 立即执行发布（body: id）。
+   * POST /api/media/plan/run — 立即执行发布（body: `{ planId, force? }`）。
    * 状态：approved → publishing → published / degraded（LOGIN_EXPIRED 回 approved）。
+   * `force: true` 只在人主动点「现在发」时由前端传，允许重跑 degraded / failed / publishing。
    */
   const planRun: ConnectionFetchRoute = {
     path: `${ROUTE_PREFIX}/plan/run`,
     methods: ['POST'],
     requestBody: 'buffered',
     fetch: async (request) => {
-      const body = await readJson<{ planId?: string }>(request)
-      const result = await runPlanCore(domain, config, body?.planId ?? '')
+      const body = await readJson<{ planId?: string; force?: boolean }>(request)
+      const result = await runPlanCore(domain, config, body?.planId ?? '', { force: body?.force === true })
       return json(
         result.ok ? { ok: true, data: result.data } : { ok: false, code: result.code, message: result.message },
         result.status,

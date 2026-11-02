@@ -58,6 +58,39 @@
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .muted { font-size: 12px; color: var(--ms-text2); }
 .tiny { font-size: 11px; color: var(--ms-text3); }
+/*
+ * 操作结果条（「现在发」等长耗时动作落到页头的结论）。
+ * 成绿败红、信息态中性描边：一行 11px 灰字夹在页头里，用户只会当成装饰，
+ * 于是「点了没反应」—— 反馈必须比正文更抢眼。
+ */
+.noticeBar {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--ms-border-strong);
+  border-radius: 10px;
+  background: var(--ms-surface-2);
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--ms-text2);
+}
+.noticeBarOk { border-color: var(--ms-success); background: var(--ms-success-soft); color: var(--ms-success); }
+.noticeBarBad { border-color: var(--ms-danger); background: var(--ms-danger-soft); color: var(--ms-danger); }
+.noticeBody { flex: 1; min-width: 0; word-break: break-word; }
+.noticeClose {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.65;
+  cursor: pointer;
+}
+.noticeClose:hover { opacity: 1; }
 .errorText { font-size: 12px; color: var(--ms-danger); }
 /* 出图失败提示：软底无边框，长错误文本可换行细看 */
 .imgNote {
