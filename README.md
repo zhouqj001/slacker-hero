@@ -8,7 +8,7 @@
 
 - [dsh](https://github.com/deepseek-ai/deepseek-harness) 是 DeepSeek 官方开源的 Agent Harness(npm 包 [`@deepseek-ai/dsh`](https://www.npmjs.com/package/@deepseek-ai/dsh)),提供 Agent 会话、工具调用、Web 工作台等完整能力
 - 内核为 **Cordis 插件化架构**,一切能力(基础运行时、Web UI、第三方扩展)均以 plugin/bundle 形式按序装载
-- 本项目以 npm 壳包方式锁定运行时版本 **0.1.5-rc.2**(`vendor/dsh-runtime/package.json`,node_modules 本地安装,不入库)
+- 本项目以 npm 壳包方式锁定运行时版本 **0.2.0-rc.2**(`vendor/dsh-runtime/package.json`,node_modules 本地安装,不入库)
 
 ---
 
@@ -21,6 +21,8 @@
 | **slacker profile** | 声明式 bundle 清单(`shell/dsh-profile/slacker/`):dsh 基础包 + Web UI + 第三方插件 + 本项目自有插件,版本由 pnpm-lock 锁定 |
 | **novel 插件** | 小说阅读器,随 slacker profile 安装(见下方功能表) |
 | **ui-slacker 插件** | 茶水间/股票/知乎/迷你游戏,同时以 UMD 方式注入独立透明窗口(见下方功能表) |
+| **media 插件** | 媒体工作台:选题 → 写作 → 配图 → 审核 → 多平台发布 → 复盘(见下方功能表) |
+| **writer 插件** | 小说工坊:AI 长篇写作 + 番茄章节发布(见下方功能表) |
 
 ### slacker profile 内置的第三方插件
 
@@ -29,7 +31,6 @@
 | 插件 | 作者 | 说明 |
 |------|------|------|
 | **dsh-better-sidebar** | 社区 | VSCode 式右侧边栏:资源管理器 / 编辑器 / 终端 / Git / 浏览器,按会话隔离;开放 service 供其他插件注册侧栏标签页与文件查看器 |
-| **@dely0/dsh-personal-workbench** | [dely0](https://www.npmjs.com/package/@dely0/dsh-personal-workbench) | 个人工作台:日历 + 层级任务 + AI 澄清/拆解/执行/复盘 + AI 智能排序/日报周报 + 桌面提醒 |
 | **dshmarket** | 社区 | DSH 可视化插件市场:浏览、搜索、一键安装社区插件 |
 | **dsh-dream-skin** | 社区 | 换肤插件:8 套 iOS / Linear 式清透冷调主题 + 弥散光壁纸 + 每皮肤智能背景与强调色,支持主题包分享 |
 
@@ -45,6 +46,8 @@
 | **小说阅读器** | 本地 TXT 书架、章节切分、进度持久化、网络书源阅读;仓库根目录内置 [`legado-book-sources.json`](./legado-book-sources.json) (Legado 社区书源合集),在「书源」页选择该文件导入(自动识别 Legado 格式并转换)即可在线搜书 |
 | **知乎摸鱼** | 推荐流卡片阅读,Cookie 登录(Cookie 与浏览器头由 Rust 侧代理注入,不落前端),四层去重防重复推送,正文分段就地展开,图片默认不发请求(摸鱼特性) |
 | **迷你游戏** | 贪吃蛇、2048,分数本地存储 |
+| **媒体工作台** | 六条业务线(选题/写稿/配图/审核/发布/复盘)。选题聚合头条热点,写稿走多模型 LLM,配图支持百炼/硅基流动/魔搭/Cloudflare/Pollinations 五种方言;发布覆盖头条、公众号、知乎、小红书,抖音为草稿包(手动粘贴)。所有发布以「文章通过审批」为唯一闸口,未过审到点只跳过 |
+| **小说工坊** | 长篇 AI 写作:生成 → 定稿 → 番茄发布。含写作教义常量、风格原型、beat 三字段(promise/uncertainty/payoff)、stale 记忆失效、AI 味与连续性合并审稿、创作日志 |
 
 数据源为东方财富公开接口,全链路 HTTPS + GB18030 自动转码。
 
@@ -73,7 +76,7 @@
 
 ```bash
 npm run setup                          # 根装 @tauri-apps/cli → 两个插件各自 pnpm install + bundle → 同步独立窗口资源到 shell/ui/
-cd vendor/dsh-runtime && npm install   # 安装 dsh 运行时 (@deepseek-ai/dsh 0.1.5-rc.2)
+cd vendor/dsh-runtime && npm install   # 安装 dsh 运行时 (@deepseek-ai/dsh 0.2.0-rc.2)
 cd ../..
 ```
 
@@ -104,12 +107,18 @@ slacker-hero/
 │   │   └── slacker/          # dsh profile 模板 (bundle 清单 + 插件依赖)
 │   ├── plugins/
 │   │   ├── ui-slacker/       # 茶水间/股票/知乎/游戏 前端 (tsdown)
-│   │   └── novel/            # 小说阅读器前端 (tsdown)
+│   │   ├── novel/            # 小说阅读器前端 (tsdown)
+│   │   ├── media/            # 媒体工作台 (tsdown)
+│   │   └── writer/           # 小说工坊 (tsdown)
+│   ├── dsh-hotfix/           # dsh 运行时补丁 (整文件 + hotfix.json + patches/)
 │   ├── scripts/
+│   │   ├── deploy-plugin.cjs      # 插件打包 → 自检 → 分发 → 同步补丁
+│   │   ├── sync-hotfix.cjs        # 把补丁盖到全部 dsh 副本 (含哈希三态校验)
+│   │   ├── snapshot-profile.cjs   # 运行期 profile 配置快照回模板
 │   │   └── standalone-assets.cjs  # 同步 HTML/JS → shell/ui/
 │   └── ui/                   # 运行时资源 (自动生成,不入库)
 └── vendor/
-    └── dsh-runtime/          # dsh 运行时锚点 (npm 壳包 0.1.5-rc.2)
+    └── dsh-runtime/          # dsh 运行时锚点 (npm 壳包 0.2.0-rc.2)
 ```
 
 ---
