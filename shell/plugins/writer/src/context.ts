@@ -14,6 +14,8 @@ export interface ContextSetting {
   state?: string
   knownBy?: string[]
   stale?: boolean
+  /** 按卷渐进开放：从第 N 卷起才对读者揭晓（缺省 = 全书可见）。 */
+  visibleFromVolume?: number
 }
 
 /** 伏笔条目的最小面。 */
@@ -65,11 +67,49 @@ export interface ChapterContext {
   p2: ContextItem[]
   /** 预算溢出/失效后仅保留名称的设定。 */
   nameOnly: string[]
+  /**
+   * 本卷尚未揭晓的设定（`visibleFromVolume` > 当前卷）。
+   * 刻意只给名称而不给内容：模型知道「有这号人/这桩事」才不会写矛盾，
+   * 但拿不到细节就不会提前点破——这正是「渐进开放」想要的。
+   */
+  withheld: { name: string; fromVolume: number }[]
+  /** 本章所在卷号（卷边界无法判定时为 undefined，此时不做任何隐藏）。 */
+  volume?: number
   stats: { p0Chars: number; p1Chars: number; p2Chars: number; fullSettings: number; nameOnlySettings: number }
 }
 
 /** 各层字符预算（溢出按 P2 → P1 低分 → 设定降级为名称的顺序裁）。 */
 export const CONTEXT_BUDGET = { p0: 1600, p1: 1500, p2: 600 } as const
+
+/**
+ * 卷边界约定：卷纲摘要末尾写「本卷预计写到第 X 章」（wizard 与开新卷 prompt 都要求）。
+ * 只认「写到/截至 + 第 X 章」这种明确表述 —— 摘要里顺带提到的其它章号不能当边界。
+ */
+const VOLUME_END_RE = /(?:写到|截至)\s*第\s*(\d+)\s*章/
+
+/**
+ * 第 no 章属于第几卷。卷边界任一缺失或非单调递增时返回 undefined：
+ * 拿不准边界就不做隐藏（把设定全给出来），错着隐藏会让模型写出自相矛盾的情节。
+ */
+export function volumeIndexOf(
+  no: number,
+  volumes: { index: number; summary: string }[] | undefined,
+): number | undefined {
+  if (!volumes || volumes.length === 0) return undefined
+  const parsed = [...volumes]
+    .sort((a, b) => a.index - b.index)
+    .map(v => {
+      const m = VOLUME_END_RE.exec(v.summary ?? '')
+      return { index: v.index, end: m ? Number(m[1]) : NaN }
+    })
+  if (parsed.some(v => !Number.isFinite(v.end) || v.end <= 0)) return undefined
+  for (let i = 1; i < parsed.length; i++) {
+    if (parsed[i].end <= parsed[i - 1].end) return undefined
+  }
+  // 写到规划之外（续排超出了最后一卷的边界）：算作最后一卷
+  const hit = parsed.find(v => no <= v.end)
+  return (hit ?? parsed[parsed.length - 1]).index
+}
 
 /** 任务文本里的中文/英文二元组（用于确定性相关度打分）。 */
 function bigrams(text: string): Set<string> {
@@ -137,6 +177,8 @@ export function buildChapterContext(args: {
   chapterSummaries: { no: number; summary: string }[]
   prevTail: string
   explicitRefs: string[]
+  /** 卷纲（用于算本章所在卷，配合 setting.visibleFromVolume 做渐进开放）。 */
+  volumes?: { index: number; summary: string }[]
 }): ChapterContext {
   const no = args.beat.no
   const taskText = [args.beat.beat, args.beat.hook, args.beat.promise, args.beat.uncertainty].filter(Boolean).join('\n')
@@ -145,11 +187,18 @@ export function buildChapterContext(args: {
   const p1: ContextItem[] = []
   const p2: ContextItem[] = []
   const nameOnly: string[] = []
+  const withheld: { name: string; fromVolume: number }[] = []
+  const volume = volumeIndexOf(no, args.volumes)
 
-  // 设定：stale 一律降级仅名称；其余按打分分三层
+  // 设定：stale 一律降级仅名称；超出当前卷可见范围的只留名称（渐进开放）；
+  // 其余按打分分三层
   for (const se of args.settings) {
     if (se.stale) {
       nameOnly.push(`${se.name}（待复核，旧记录可能过时）`)
+      continue
+    }
+    if (volume != null && se.visibleFromVolume != null && se.visibleFromVolume > volume) {
+      withheld.push({ name: se.name, fromVolume: se.visibleFromVolume })
       continue
     }
     const { tier, score } = scoreSetting(se, taskText, taskGrams, args.explicitRefs)
@@ -241,6 +290,8 @@ export function buildChapterContext(args: {
     p1: p1Packed.kept,
     p2: p2Packed.kept,
     nameOnly: [...new Set(cleanNameOnly)],
+    withheld,
+    ...(volume != null ? { volume } : {}),
     stats: { p0Chars, p1Chars: charsOf(p1Packed.kept), p2Chars: charsOf(p2Packed.kept), fullSettings, nameOnlySettings: cleanNameOnly.length },
   }
 }

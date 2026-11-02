@@ -9,8 +9,8 @@ import {
   buildAiFlavorConstraints,
   buildDoctrineBlock,
   type Archetype,
-} from './style'
-import { GENERIC_FINGERPRINT, type QualityStats } from './quality'
+} from './style.ts'
+import { GENERIC_FINGERPRINT, type QualityStats } from './quality.ts'
 import type { ChapterContext } from './context.ts'
 
 /** LLM 失败信息（fail-closed：上层把它转成 SSE error 帧或 data.fail）。 */
@@ -254,6 +254,7 @@ export function buildNewVolumePrompts(input: NewVolumeInput): string {
     '',
     '你是网文主编，为一本连载小说开启新卷。严格按 JSON 输出，不要输出任何其他文字。',
     '输出：卷纲摘要（100–200 字，承接总纲与已完成卷）+ 前 12 个 beat。',
+    '卷纲摘要末尾必须写「本卷预计写到第 X 章」（X 为本卷最后一章的章号）——上下文装配靠它判断本章属于第几卷。',
     '规则：第 1 个 beat 开新卷冲突（入口即事件）；第 6 个左右安排爽点；每个 beat 必须给 promise 与 uncertainty（形态多样，见写作教义），适当时用 payoffOf 标注回收前文 promise；每个 beat 的 hook 写清章末钩子。',
     'JSON 结构：{"volume":{"title":"卷标题","summary":"卷纲摘要"},"beats":[{"no":N,"title":"","beat":"","hook":"","promise":"","uncertainty":"","isCool":false,"isClimax":false}]}',
     '',
@@ -372,6 +373,14 @@ export function buildChapterPrompts(input: ChapterPromptInput): string {
   if (input.context.p1.length > 0) parts.push(`【上下文·相关】\n${input.context.p1.map(i => i.text).join('\n')}`)
   if (input.context.p2.length > 0) parts.push(`【上下文·背景（仅作一致性参照，不要展开）】\n${input.context.p2.map(i => i.text).join('\n')}`)
   if (input.context.nameOnly.length > 0) parts.push(`【其余已有设定（仅名称，如需提及请与前文一致）】${input.context.nameOnly.join('、')}`)
+  // 渐进开放：超前的设定只给名字，明确禁止点破，否则等于把本卷的悬念提前拆了
+  if (input.context.withheld.length > 0) {
+    const lines = input.context.withheld.map(w => `${w.name}（第 ${w.fromVolume} 卷起揭晓）`)
+    parts.push([
+      '【本卷尚未揭晓的设定（可埋线、可让读者感到不对劲，但**不得写出其内容、不得点破、不得让角色说出真相**）】',
+      lines.join('、'),
+    ].join('\n'))
+  }
   // 四层装配 6：去 AI 味硬约束（阈值随原型指纹）
   parts.push(buildAiFlavorConstraints(input.archetype))
   parts.push([
@@ -566,6 +575,99 @@ export function parseReviewResult(text: string): ReviewResult {
     })
   }
   return out
+}
+
+// ------------------------------------------------------------------
+// 段级改写（M2）：选中一段 → 按一句话要求改写，只动这一段
+//   与「重新生成本章」的区别：不重写整章、不动章纲、不落质检，
+//   改完把文本回填到选区，交给人工判断（程序不自动采纳）。
+// ------------------------------------------------------------------
+
+export interface RewriteInput {
+  /** 选中原文（已由调用方 trim 与长度校验）。 */
+  text: string
+  /** 用户改写要求，一句话（如「更紧凑」「加强冲突」「去掉解说腔」）。 */
+  instruction: string
+  chapterNo?: number
+  /** 本章任务与章末钩子（给改写定方向，可空）。 */
+  beatText?: string
+  hookText?: string
+  /** 选区在已保存正文里的前文末尾（≤200 字，可空）。 */
+  before?: string
+  /** 选区后文开头（≤200 字，可空）。 */
+  after?: string
+  /** 正文里实际出现的设定（只给相关的几条，避免把全量设定塞进来）。 */
+  settings?: ReviewSetting[]
+  /** 目标字数（默认按原文长度算）。 */
+  targetWords?: number
+  archetype?: Archetype | null
+  /** 文风卡（book.styleCard，可空）。 */
+  styleCard?: string
+}
+
+/** 改写目标字数的下限/上限（按原文长度推导，允许 ±30% 浮动）。 */
+export function rewriteWordBudget(len: number): { min: number; max: number } {
+  const base = Math.max(30, len)
+  return { min: Math.round(base * 0.7), max: Math.round(base * 1.3) }
+}
+
+/**
+ * 段级改写 prompt。刻意不复用整章生成的教义块：改写要「贴着原文改」，
+ * 塞进全套写作教义会诱导模型另起炉灶重写整段情节。
+ */
+export function buildRewritePrompts(input: RewriteInput): string {
+  const budget = rewriteWordBudget(input.text.length)
+  const parts: string[] = []
+  parts.push([
+    '你是通俗小说的改稿编辑。按作者要求改写给定段落，**只输出改写后的正文**。',
+    '不要解释改了什么、不要加标题、不要用 Markdown、不要用引号把整段包起来，也不要输出「改写后：」这类前缀。',
+  ].join('\n'))
+
+  parts.push([
+    '\n【硬约束（违反即视为任务失败）】',
+    '1. 只改这一段：保留全部人名、地名、专有名词、数字与原作设定，不得新增原作没有的人物、情节或设定。',
+    '2. 维持原有叙述人称、时距与限知范围，不得切换到别的角色视角。',
+    '3. 段的开头要承接前文最后一个动作/情绪，段的结尾不要提前收束本章（不要写成总结句）。',
+    `4. 字数控制在 ${budget.min}–${budget.max} 字之间（原文 ${input.text.length} 字）。`,
+    '5. 不要把原文改写成大纲、台词表或分点罗列，也不要在结尾加任何说明性括号。',
+  ].join('\n'))
+
+  if (input.styleCard) parts.push(`\n【文风要求】\n${input.styleCard.slice(0, 800)}`)
+  if (input.chapterNo != null) parts.push(`【本章定位】第 ${input.chapterNo} 章`)
+  if (input.beatText) parts.push(`本章剧情任务：${input.beatText}`)
+  if (input.hookText) parts.push(`章末钩子：${input.hookText}`)
+  if (input.settings && input.settings.length > 0) {
+    const lines = input.settings.map(s => `- ${s.name}（${s.kind}）：${s.summary}`)
+    parts.push(`【相关设定（保持一致，不要展开解释）】\n${lines.join('\n')}`)
+  }
+  if (input.before) parts.push(`【前文末尾（衔接用，不要复述）】\n…${input.before}`)
+  if (input.after) parts.push(`【后文开头（不要与之重复）】\n${input.after}…`)
+
+  parts.push(`\n【改写要求】${input.instruction}`)
+  parts.push(`\n【待改写原文】\n${input.text}`)
+  return parts.join('\n')
+}
+
+/**
+ * 清洗改写输出：标题行 / 代码围栏 / 「改写后：」前缀 / 整体包裹的引号。
+ * 返回空串表示这次输出不可用（由调用方按 EMPTY_RESPONSE 处理，不静默替换选区）。
+ */
+export function parseRewriteText(raw: string): string {
+  let t = raw.trim()
+  if (!t) return ''
+  // 整段代码围栏
+  const fence = /^```[a-zA-Z]*\n([\s\S]*?)\n```$/.exec(t)
+  if (fence) t = fence[1].trim()
+  // 行内围栏
+  t = t.replace(/^```[a-zA-Z]*\s*/u, '').replace(/```\s*$/u, '').trim()
+  // 「改写后：」/「改写如下：」等前缀（只剥开头一处）
+  t = t.replace(/^(改写后|改写如下|修改后|改后)\s*[:：]\s*/u, '')
+  // 去掉整体包裹的 ASCII 引号（模型偶尔会加）。
+  // 刻意不处理 「」『』“”：中文小说整段就是一句对白时会合法地以引号首尾，
+  // 剥掉会把对白符号吃掉。
+  const wrapped = /^"([\s\S]*)"$/u.exec(t)
+  if (wrapped) t = wrapped[1].trim()
+  return t.trim()
 }
 
 // ------------------------------------------------------------------

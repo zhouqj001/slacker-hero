@@ -36,6 +36,12 @@ jobs:
         working-directory: shell/plugins/media
         run: node --experimental-strip-types --test test/imagegen.test.ts
 
+      # 改写 prompt / 输出清洗 / 卷边界判定。llm.ts 依赖 style.ts+quality.ts
+      # （纯常量与纯函数），导入已带 .ts 扩展名，可直接跑源码。
+      - name: writer 纯函数测试
+        working-directory: shell/plugins/writer
+        run: node --experimental-strip-types --test test/rewrite.test.ts
+
   rust:
     name: Rust 检查与单元测试
     runs-on: ubuntu-22.04

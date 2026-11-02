@@ -127,6 +127,9 @@ interface LlmConfigResp {
   providers?: { id: string; name?: string }[]
 }
 
+/** 改写面板的常用要求（一键填入输入框，用户仍可改）。 */
+const REWRITE_PRESETS = ['更紧凑', '加强冲突', '去解说腔', '增加细节', '改成对白'] as const
+
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -152,6 +155,12 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
   const [saveBusy, setSaveBusy] = useState(false)
   const chSess = useRef<{ sessionId?: string; baseline?: number }>({})
   const genAbort = useRef<AbortController | null>(null)
+  // 段级改写（M2）：选区快照 + 上一次改写前的整篇稿，供一键撤销
+  const [rwPanel, setRwPanel] = useState<{ start: number; end: number; text: string } | null>(null)
+  const [rwInstruction, setRwInstruction] = useState('')
+  const [rwBusy, setRwBusy] = useState(false)
+  const [rwUndo, setRwUndo] = useState<{ start: number; end: number; text: string; source: string } | null>(null)
+  const contentRef = useRef<HTMLTextAreaElement | null>(null)
 
   // ── 大纲 ──
   const [beatsRun, setBeatsRun] = useState<BeatsRun | null>(null)
@@ -714,6 +723,97 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
     }
   }, [bookId, content, selNo, showToast])
 
+  /* ── 设定：渐进开放（从第几卷起揭晓）─────────────── */
+
+  const saveSettingVolume = useCallback(async (id: string, raw: string) => {
+    const v = raw.trim()
+    const n = v === '' ? null : Number(v)
+    if (n != null && (!Number.isInteger(n) || n < 1 || n > 99)) {
+      showToast('卷号需为 1–99 的整数；留空 = 全书可见', true)
+      return
+    }
+    try {
+      await apiPost<{ id: string; visibleFromVolume: number | null }>('/api/writer/setting/update', { id, visibleFromVolume: n })
+      showToast(n == null ? '已设为全书可见' : `已设为第 ${n} 卷起揭晓（本卷只给名字）`)
+      reloadDetail()
+    } catch (err) {
+      showToast(errMsg(err), true)
+    }
+  }, [reloadDetail, showToast])
+
+  /* ── 段级改写（M2）：只改选区，不写库 ───────────────── */
+  const openRewrite = useCallback(() => {
+    const el = contentRef.current
+    if (!el) return
+    const start = el.selectionStart ?? 0
+    const end = el.selectionEnd ?? 0
+    // 15 字以下没得改：模型只会把词换个说法，白烧一次调用
+    if (end - start < 15) {
+      showToast('请先在正文里选中要改写的一段（至少 15 字）', true)
+      return
+    }
+    setRwPanel({ start, end, text: content.slice(start, end) })
+    setRwInstruction('')
+  }, [content, showToast])
+
+  const submitRewrite = useCallback(async () => {
+    if (!rwPanel || selNo == null) return
+    const instruction = rwInstruction.trim()
+    if (instruction === '') {
+      showToast('请先填改写要求，例如「更紧凑」「加强冲突」', true)
+      return
+    }
+    setRwBusy(true)
+    try {
+      const sess = chSess.current
+      const r = await apiPost<{
+        text?: string
+        words?: number
+        sourceWords?: number
+        anchored?: boolean
+        fail?: { zh: string; action?: string }
+        sessionId: string | null
+        baseline: number
+      }>('/api/writer/chapter/rewrite', {
+        bookId, no: selNo, text: rwPanel.text, instruction,
+        sessionId: sess.sessionId, baseline: sess.baseline,
+      })
+      chSess.current = { sessionId: r.sessionId ?? undefined, baseline: r.baseline }
+      if (r.fail) {
+        showToast(`改写失败：${r.fail.zh}${r.fail.action ? `（${r.fail.action}）` : ''}；原文未改动`, true)
+        return
+      }
+      if (!r.text) return
+      // 只替换选区，其余原文一个字不动
+      const next = content.slice(0, rwPanel.start) + r.text + content.slice(rwPanel.end)
+      setRwUndo({ start: rwPanel.start, end: rwPanel.end, text: rwPanel.text, source: content })
+      setContent(next)
+      setDirty(true)
+      setRwPanel(null)
+      const caret = rwPanel.start + r.text.length
+      requestAnimationFrame(() => {
+        const el = contentRef.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(caret, caret)
+      })
+      const note = r.anchored === false ? '；未在已保存正文里定位到这段，未带前后文' : ''
+      showToast(`已改写 ${r.sourceWords ?? 0} → ${r.words ?? 0} 字${note}（记得保存）`)
+    } catch (err) {
+      showToast(errMsg(err), true)
+    } finally {
+      setRwBusy(false)
+    }
+  }, [bookId, content, rwInstruction, rwPanel, selNo, showToast])
+
+  const undoRewrite = useCallback(() => {
+    if (!rwUndo) return
+    setContent(rwUndo.source)
+    setDirty(true)
+    setRwUndo(null)
+    showToast('已撤销本次改写（还没保存的话，内容已回到改写前）')
+  }, [rwUndo, showToast])
+
   /* ── 大纲 ─────────────────────────────────────────────── */
 
   const runBeats = useCallback((kind: 'more' | 'volume') => {
@@ -1025,6 +1125,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                     <span className={s.wordsBadge}>{fmtWords(content.length)}</span>
                   </div>
                   <textarea
+                    ref={contentRef}
                     className={`${s.textarea} ${s.contentArea}`}
                     value={content}
                     placeholder={beatOf(selNo) ? `本章节拍：${beatOf(selNo)?.beat}\n章末钩子：${beatOf(selNo)?.hook}\n\n点击「写下一章」或右侧按钮生成本章初稿，也可以直接手写。` : '本章还没有章纲，可先手写，或到「大纲」页续排。'}
@@ -1040,6 +1141,15 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                       {saveBusy ? '保存中…' : '保存'}
                     </button>
                     <button className={s.btn} disabled={!ch || (ch.snapshots?.length ?? 0) === 0} onClick={restorePrev}>恢复上一版</button>
+                    <button
+                      className={s.btn}
+                      disabled={content.trim() === '' || rwBusy || gen != null || finBusy || bookBusy}
+                      onClick={openRewrite}
+                      title="先在正文里选中一段，再点这里"
+                    >{rwBusy ? '改写中…' : '改写选中'}</button>
+                    {rwUndo && (
+                      <button className={s.btn} disabled={rwBusy || gen != null} onClick={undoRewrite}>撤销改写</button>
+                    )}
                     <button
                       className={s.btn}
                       disabled={content.trim() === '' || finBusy || gen != null || bookBusy}
@@ -1249,7 +1359,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
         {/* ── 设定 ── */}
         {tab === 'settings' && (
           <div className={s.col}>
-            <div className={s.hint}>设定由新书向导创建、随逐章「定稿回写」人工确认后维护，此页只读；出处章节被重写后条目会标记「待复核」。</div>
+            <div className={s.hint}>设定由新书向导创建、随逐章「定稿回写」人工确认后维护，正文只读；唯一可改的是每条末尾的「从第几卷起揭晓」。出处章节被重写后条目会标记「待复核」。</div>
             {d.settings.length === 0 && <div className={s.tiny}>暂无设定记录。</div>}
             {d.settings.map(st => (
               <div key={st.id} className={`${s.card} ${st.stale ? s.staleCard : ''}`}>
@@ -1289,6 +1399,26 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                 )}
                 {st.state && <div className={s.row}><span className={`${s.tag} ${s.tagCool}`}>当前状态</span><span className={s.muted}>{st.state}</span></div>}
                 {st.quote && <div className={s.tiny}>出处摘录：「{st.quote}」</div>}
+                <div className={s.row}>
+                  <span className={s.tiny}>从第几卷起揭晓</span>
+                  <input
+                    // 非受控：失焦/回车才提交，免得每敲一个数字就打一次接口
+                    key={`${st.id}:${st.visibleFromVolume ?? ''}`}
+                    className={`${s.input} ${s.numInput}`}
+                    type="number"
+                    min={1}
+                    max={99}
+                    defaultValue={st.visibleFromVolume ?? ''}
+                    placeholder="全书"
+                    onBlur={e => void saveSettingVolume(st.id, e.currentTarget.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur() }}
+                  />
+                  <span className={s.tiny}>
+                    {st.visibleFromVolume != null
+                      ? `第 ${st.visibleFromVolume} 卷起才写进 prompt；本卷只给名字并提醒模型别点破`
+                      : '全书可见（留空不限制）'}
+                  </span>
+                </div>
               </div>
             ))}
           </div>
@@ -1509,6 +1639,50 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       )}
 
       {/* 全书体检报告 */}
+      {rwPanel && (
+        <Modal
+          title="改写选中段"
+          width={620}
+          onClose={rwBusy ? undefined : () => setRwPanel(null)}
+          footer={(
+            <>
+              <span className={s.tiny}>只替换选中这一段，其余正文不动；改完不自动保存</span>
+              <span className={s.spacer} />
+              <button className={s.btn} disabled={rwBusy} onClick={() => setRwPanel(null)}>取消</button>
+              <button
+                className={s.btnPrimary}
+                disabled={rwBusy || rwInstruction.trim() === ''}
+                onClick={() => void submitRewrite()}
+              >{rwBusy ? '改写中…' : '改写'}</button>
+            </>
+          )}
+        >
+          <div className={s.col}>
+            <div className={s.tiny}>原文 {rwPanel.text.length} 字（第 {rwPanel.start}–{rwPanel.end} 字位置）</div>
+            <div className={s.rwSource}>{rwPanel.text}</div>
+            <div className={s.row}>
+              <span className={s.tiny}>常用要求</span>
+              {REWRITE_PRESETS.map(p => (
+                <button
+                  key={p}
+                  className={s.btnSm}
+                  disabled={rwBusy}
+                  onClick={() => setRwInstruction(p)}
+                >{p}</button>
+              ))}
+            </div>
+            <input
+              className={s.input}
+              value={rwInstruction}
+              placeholder="改写要求（一句话）：更紧凑 / 加强冲突 / 去掉解说腔…"
+              disabled={rwBusy}
+              onChange={e => setRwInstruction(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter' && !rwBusy) void submitRewrite() }}
+            />
+          </div>
+        </Modal>
+      )}
+
       {inspectReport && (
         <Modal
           title="全书体检报告"

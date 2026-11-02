@@ -25,6 +25,7 @@ import {
   buildMoreBeatsPrompts,
   buildNewVolumePrompts,
   buildReviewPrompts,
+  buildRewritePrompts,
   buildWizardPrompts,
   parseArchetypeId,
   parseBeatsProposal,
@@ -32,6 +33,7 @@ import {
   parseFinalizeExtract,
   parseInspectResult,
   parseReviewResult,
+  parseRewriteText,
   parseWizardProposal,
   resolveLlmError,
   stripHookMark,
@@ -820,6 +822,7 @@ async function generateChapterCore(opts: {
     chapterSummaries,
     prevTail: prev?.content ? prev.content.slice(-300) : '',
     explicitRefs,
+    volumes: book.outline.volumes,
   })
   const repairNotes = opts.repair?.issues.map(i => `[${i.level}] ${i.code}：${i.message}`)
   const prompt = buildChapterPrompts({
@@ -1502,6 +1505,33 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
       return json({ ok: true, data: next })
     }),
 
+    // ---------------- 设定 ----------------
+
+    /**
+     * POST /api/writer/setting/update — 只改「从第几卷起揭晓」这一个字段。
+     * 故意不开放整条设定覆盖：设定正文由定稿回写维护，手改与回写会互相打架。
+     * null / 缺省 = 全书可见（删掉字段而不是存 0，避免两种「未设置」语义并存）。
+     */
+    route('/api/writer/setting/update', ['POST'], async (request) => {
+      const body = await readJson<{ id?: string; visibleFromVolume?: number | null }>(request) ?? {}
+      const id = body.id
+      if (!id) return fail('INVALID_REQUEST', 'id 必填')
+      const rec = domain.table('setting').get(id)
+      if (!rec) return fail('SETTING_NOT_FOUND', `设定 ${id} 不存在`)
+      const raw = body.visibleFromVolume
+      const next = { ...rec, updatedAt: Date.now() }
+      if (raw == null) {
+        delete next.visibleFromVolume
+      } else {
+        if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 99) {
+          return fail('INVALID_REQUEST', '卷号需为 1–99 的整数（留空 = 全书可见）')
+        }
+        next.visibleFromVolume = raw
+      }
+      await domain.table('setting').put(next.id, next)
+      return json({ ok: true, data: { id: next.id, visibleFromVolume: next.visibleFromVolume ?? null } })
+    }),
+
     // ---------------- 章节 ----------------
 
     // 章列表（不含正文，正文按章拉取）
@@ -2153,6 +2183,103 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
       await chapters.put(ch.id, { ...ch, quality, updatedAt: reviewedAt })
       void writeLog(domain, { bookId: book.id, no, stage: 'review', ok: true, ms: reviewedAt - t0, issueCount: review.issues.length, model: result.model ?? modelLabel(resolveModelRef('review', domain, config)) })
       return json({ ok: true, data: { review: { ...review, blockCount, warnCount, reviewedAt }, quality, sessionId: result.sessionId, baseline: result.baseline } })
+    }),
+
+    // ---------------- 段级改写（M2，只改选区，不落库） ----------------
+
+    /**
+     * POST /api/writer/chapter/rewrite — 改选中段。
+     * 只返回改写文本，**不写库**：由编辑器回填到选区、标脏，用户自己决定是否保存
+     * （与「重新生成本章」互斥：那条会落稿 + 跑质检）。
+     * 锚点（前文末尾/后文开头）从**已保存**正文里按选中文本定位；定位不到
+     * （用户改了还没存）就退化成无锚点，而不是拿旧正文硬凑。
+     */
+    route('/api/writer/chapter/rewrite', ['POST'], async (request) => {
+      const body = await readJson<SessionBody & {
+        bookId?: string
+        no?: number
+        text?: string
+        instruction?: string
+      }>(request) ?? {}
+      const book = getBook(domain, body.bookId)
+      const no = body.no
+      if (typeof no !== 'number' || !Number.isInteger(no) || no <= 0) return fail('INVALID_REQUEST', 'no 必填')
+      const text = (body.text ?? '').trim()
+      if (text.length < 15) return fail('INVALID_REQUEST', '选中的内容太短（至少 15 字），请多选一段')
+      if (text.length > 4000) return fail('INVALID_REQUEST', `选中的内容过长（${text.length} 字，上限 4000 字），请分段改写`)
+      const instruction = (body.instruction ?? '').trim()
+      if (instruction === '') return fail('INVALID_REQUEST', '请先填改写要求（例如「更紧凑」「加强冲突」）')
+      if (instruction.length > 200) return fail('INVALID_REQUEST', '改写要求最多 200 字')
+      const ch = getChapter(domain, book.id, no)
+      if (!ch) return fail('CHAPTER_MISSING', `第 ${no} 章还不存在`)
+      const beat = book.outline.beats.find(b => b.no === no)
+      const archetype = resolveArchetype(book.archetype ?? '')
+
+      // 锚点：在已保存正文里找选区；找不到（未保存的改动）就不给锚点
+      let before: string | undefined
+      let after: string | undefined
+      const at = ch.content.indexOf(text)
+      if (at >= 0) {
+        before = ch.content.slice(Math.max(0, at - 200), at).trim() || undefined
+        after = ch.content.slice(at + text.length, at + text.length + 200).trim() || undefined
+      }
+      // 相关设定：拿选区+锚点当「正文」做一次确定性筛选，只给真正提到的几条
+      const ctx = buildReviewContext({
+        content: [before ?? '', text, after ?? ''].join('\n'),
+        settings: settingsOf(domain, book.id),
+        limit: 6,
+      })
+      const prompt = buildRewritePrompts({
+        text,
+        instruction,
+        chapterNo: no,
+        beatText: beat?.beat,
+        hookText: beat?.hook,
+        before,
+        after,
+        settings: ctx.settings.map(s => ({ kind: s.kind, name: s.name, summary: s.summary, knownBy: s.knownBy })),
+        archetype,
+        styleCard: book.styleCard || DEFAULT_STYLE_CARD,
+      })
+
+      const t0 = Date.now()
+      const selection = resolveModelRef('write', domain, config)
+      const result = await askSession(sessionCtrl(), {
+        title: `改写：第${no}章`,
+        prompt,
+        signal: request.signal,
+        sessionId: body.sessionId,
+        baseline: body.baseline,
+        // 改写属于「写正文」，与整章生成共用 write 任务模型（不新增配置项）
+        task: 'write',
+        selection,
+      })
+      const out = result.failure ? '' : parseRewriteText(result.text)
+      if (out === '') {
+        const info = result.failure ?? resolveLlmError('EMPTY_RESPONSE')
+        void writeLog(domain, {
+          bookId: book.id, no, stage: 'rewrite', ok: false, ms: Date.now() - t0,
+          model: result.model ?? modelLabel(selection), ctxChars: prompt.length, err: info.code,
+        })
+        return json({ ok: true, data: { fail: info, sessionId: result.sessionId, baseline: result.baseline } })
+      }
+      const words = countWords(out)
+      void writeLog(domain, {
+        bookId: book.id, no, stage: 'rewrite', ok: true, ms: Date.now() - t0,
+        model: result.model ?? modelLabel(selection), ctxChars: prompt.length,
+      })
+      return json({
+        ok: true,
+        data: {
+          text: out,
+          words,
+          /** 原文与改写的字数差，前端直接用（不再各自算一遍）。 */
+          sourceWords: countWords(text),
+          anchored: at >= 0,
+          sessionId: result.sessionId,
+          baseline: result.baseline,
+        },
+      })
     }),
 
     // ---------------- 全书体检（跨章一致性快检，只读） ----------------
