@@ -42,4 +42,6 @@ shell/dsh-profile/slacker/.cache/
 # 调试截图残留（启动页取样等，勿入库）
 /base.png
 /screenshot*.png
+# 安全删除工具留下的回收目录（Linux 桌面端本地操作副产物）
+.Trash-*/
 # 有意提交: shell/src-tauri/Cargo.lock 与 shell/plugins/*/pnpm-lock.yaml
