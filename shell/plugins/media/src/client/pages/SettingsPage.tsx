@@ -263,7 +263,9 @@ export function SettingsPage(props: Props): JSX.Element {
       setSched(s => (s ? { ...s, ...res } : s))
       setSchedNote(
         typeof next.autoRelease === 'boolean'
-          ? (next.autoRelease ? '已开启全自动发布：填完后程序自动点「预览并发布」' : '已关闭全自动发布：填完后等你手动点「预览并发布」')
+          ? (next.autoRelease
+            ? '已开启全自动发布：今日头条填完后程序会自己点「预览并发布」（其它平台仍只填稿）'
+            : '已关闭全自动发布：所有平台都是填好稿、等你点最后一下')
           : '已保存轮询间隔',
       )
     } catch (e) {
@@ -898,7 +900,10 @@ export function SettingsPage(props: Props): JSX.Element {
               />
               <span>
                 全自动发布
-                <em className={s.optHint}>开启后填完正文/封面由程序精确点「预览并发布」；关闭 = 填好内容等你在浏览器里点最后一下（封面未就绪时不会自动发）</em>
+                <em className={s.optHint}>
+                  开启后程序填完正文/封面会自己点「预览并发布」并核对后台列表；关闭 = 填好内容等你在浏览器里点最后一下。
+                  仅**今日头条**有这条路径；知乎/小红书/微信不代点发布（知乎/小红书红线、微信群发需管理员确认），抖音只出草稿包。
+                </em>
               </span>
             </label>
           </div>

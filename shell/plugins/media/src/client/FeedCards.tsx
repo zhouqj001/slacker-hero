@@ -28,7 +28,7 @@ export interface FeedCardActions {
 /** 计划状态中文。 */
 const PLAN_STATE: Record<string, string> = {
   planned: '已排期', 'pending-review': '待审', approved: '已批',
-  publishing: '发布中', published: '已发', degraded: '需人工',
+  publishing: '发布中', published: '已发', degraded: '待你处理',
   failed: '失败', skipped: '跳过',
 }
 
@@ -202,9 +202,9 @@ function ReceiptCard(props: { item: Extract<FeedItem, { kind: 'receipt' }>; busy
       )}
       {pub.state === 'awaiting-manual' && (
         <>
-          <CardHead tone="warn" title={`待你点发布：${title}`} time={item.at} />
+          <CardHead tone="warn" title={`待你点${pub.actionLabel ?? '发布'}：${title}`} time={item.at} />
           <div className={s.cardBody}>
-            标题与正文已填进{platformLabel}的编辑器，请到托管浏览器窗口里点编辑器里的「发布」按钮。
+            标题与正文已填进{platformLabel}的编辑器，浏览器窗口已留在前台，请在里面点「{pub.actionLabel ?? '发布'}」。
             程序正在后台核对{platformLabel}的已发布列表，确认发出后会自动补上文章链接；没等到才需要你回填。
           </div>
           {pub.note && <div className={s.tiny}>{pub.note}</div>}
@@ -230,9 +230,9 @@ function ReceiptCard(props: { item: Extract<FeedItem, { kind: 'receipt' }>; busy
       )}
       {pub.state === 'degraded-manual' && (
         <>
-          <CardHead tone="warn" title={`需人工发布：${title}`} time={item.at} />
+          <CardHead tone="warn" title={`需人工${pub.actionLabel ?? '发布'}：${title}`} time={item.at} />
           <div className={s.cardBody}>
-            自动发布未完成，已打包好正文。打开平台后台粘贴发布后，把文章链接填回来。
+            程序没能把内容填进平台编辑器，已打包好正文。打开平台后台粘贴后点「{pub.actionLabel ?? '发布'}」，把文章链接填回来。
           </div>
           {pub.draftPackage?.hint && <div className={s.tiny}>提示：{pub.draftPackage.hint}</div>}
           <div className={s.rowWrap}>
@@ -292,7 +292,8 @@ function EventCard(props: { item: Extract<FeedItem, { kind: 'event' }>; busy: Re
   const { item, busy, actions } = props
   return (
     <div className={s.card}>
-      <CardHead icon="◇" title={`「${item.displayName}」登录过期`} time={item.at} />
+      {/* CardHead 只认 tone/title/time；原先多传的 icon 从来没被渲染过，只会让 tsc 报错 */}
+      <CardHead tone="bad" title={`「${item.displayName}」登录过期`} time={item.at} />
       <div className={s.cardBody}>
         {PLATFORM_LABEL[item.platform] ?? item.platform} 账号的登录态已失效，发布前需要重新扫码。
       </div>

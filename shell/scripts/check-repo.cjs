@@ -193,10 +193,41 @@ function checkScriptSyntax() {
   }
 }
 
+/**
+ * 5. 每个平台适配器都必须声明 `publishMode`。
+ *
+ * 接口上它是必填的，但插件只跑 tsdown（rolldown/esbuild，**不做类型检查**），
+ * 所以漏写不会在构建时爆掉——只会在运行期变成 `undefined`，然后被 UI 当成
+ * 「这个平台不会发布」。上一版的 `autoPublish` 就是这么漏的：头条和微信都没写，
+ * 结果唯一能全自动的头条在账号页显示「自动发布未接入」。这里做一次静态兜底。
+ */
+function checkPublishModes() {
+  const dir = path.join(shellDir, 'plugins', 'media', 'src', 'platforms')
+  if (!fs.existsSync(dir)) return
+  const declared = []
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
+    const src = fs.readFileSync(path.join(dir, file), 'utf8')
+    // 平台适配器有两种写法：对象字面量（wechat/toutiao/zhihu/xiaohongshu）
+    // 与工厂构造（social.ts 的 createDraftFirstAdapter）。两种都必须在源文件里
+    // 出现 publishMode 声明 —— 工厂只有一个，它产出的适配器共用同一档。
+    const names = [...src.matchAll(/export const (\w+Adapter)\b/g)].map((m) => m[1])
+    if (names.length === 0) continue
+    const hit = /publishMode:\s*'(full|semi|draft)'/.exec(src)
+    if (!hit) {
+      fail(`platforms/${file} 的 ${names.join('/')} 没有声明 publishMode（必填：full/semi/draft）`)
+      continue
+    }
+    for (const n of names) declared.push(`${n.replace(/Adapter$/, '')}=${hit[1]}`)
+  }
+  if (declared.length < 5) fail(`只扫到 ${declared.length} 个适配器（应为 5 个），publishMode 检查可能失效`)
+  else note(`发布档位：${declared.sort().join(' ')}`)
+}
+
 checkLockIntegrity()
 checkHotfixHashes()
 checkProfilePointers()
 checkScriptSyntax()
+checkPublishModes()
 
 if (!quiet) {
   for (const n of notes) console.log(`  · ${n}`)

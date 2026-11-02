@@ -215,6 +215,11 @@ export const PublishSchema = z.object({
   error: z.string().optional(),
   /** 人类可读说明（半自动时写「请在浏览器点预览并发布」，确认后写检出的状态标签）。 */
   note: z.string().optional(),
+  /**
+   * 该平台「最终发布」按钮在后台叫什么（微信「发表」/ 其它「发布」）。
+   * 只影响文案。optional：旧记录没有这个字段，前端回落成「发布」。
+   */
+  actionLabel: z.string().optional(),
   draftPackage: z.record(z.string(), z.string()).optional(),
   publishedAt: z.number().nullable(),
 })

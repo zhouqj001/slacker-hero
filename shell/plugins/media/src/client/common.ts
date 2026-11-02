@@ -128,8 +128,20 @@ export interface Account {
   publishTotal?: number
   /** 最近一次成功发布时间。 */
   lastPublishedAt?: number | null
-  /** 登录正常 + 平台适配器支持自动发布，才谈得上能发。 */
+  /**
+   * 登录正常 + 程序至少能替你填稿，才算「能发」。
+   * draft 档（抖音）连填稿都不做，这里为 false。
+   */
   canPublish?: boolean
+  /**
+   * 本次真正走哪一档：`full` 程序自己点发布 / `semi` 程序填稿、你点最后一下 /
+   * `draft` 只给草稿包。**不要**用平台名去猜，后端已按开关算好。
+   */
+  publishMode?: 'full' | 'semi' | 'draft' | null
+  /** 该平台的能力上限（头条=full）。开关关着时它仍是 full，但实际走 semi。 */
+  publishModeMax?: 'full' | 'semi' | 'draft' | null
+  /** 最终那个按钮在后台叫什么：微信「发表」，其它「发布」。 */
+  actionLabel?: string
   lastLoginCheckAt: number | null
   createdAt: number
   /** 最近一次从平台后台采集到的概况；undefined = 从没采集过。 */
@@ -255,6 +267,8 @@ export interface PublishRecord {
   error?: string
   /** 人类可读说明（半自动的待办提示 / 确认到之后的检出状态）。 */
   note?: string
+  /** 该平台「最终发布」按钮的名字（微信「发表」/ 其它「发布」）。旧记录没有，回落「发布」。 */
+  actionLabel?: string
   draftPackage?: Record<string, string>
   publishedAt: number | null
 }

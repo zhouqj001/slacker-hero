@@ -119,7 +119,7 @@ const STATUS_BADGE: Record<string, string> = {
 }
 const PLAN_STATE_LABEL: Record<string, string> = {
   planned: '已排期', 'pending-review': '待审核', approved: '已批准',
-  publishing: '发布中', published: '已发布', failed: '失败', degraded: '需人工', skipped: '已跳过',
+  publishing: '发布中', published: '已发布', failed: '失败', degraded: '待你处理', skipped: '已跳过',
 }
 const WEEK_LB = ['一', '二', '三', '四', '五', '六', '日']
 
@@ -183,6 +183,10 @@ export function ContentPage(props: {
   const [sort, setSort] = useState<'updatedAt' | 'createdAt' | 'title'>('updatedAt')
   const [pageIdx, setPageIdx] = useState(0)
   const [busyId, setBusyId] = useState<string | null>(null)
+  /** 正在「现在发」的文章 id（整篇多平台串行执行，可能几十秒）。 */
+  const [sendingId, setSendingId] = useState<string | null>(null)
+  /** 「现在发」的结果提示（长期留在页头，直到下次操作覆盖）。 */
+  const [sendNote, setSendNote] = useState<string | null>(null)
   /** 正在放大预览的素材（null = 未打开）；点击缩略图打开，点遮罩 / 按 Esc 关闭。 */
   const [preview, setPreview] = useState<AssetItem | null>(null)
   /** 正在阅读预览的文章行（null = 未打开）；点「预览」打开，点浮层外 / 按 Esc 关闭。 */
@@ -670,6 +674,50 @@ export function ContentPage(props: {
     }
   }, [load, onError])
 
+  /**
+   * 「现在发」：对这篇文章的每条可执行计划立刻跑一次 `plan/run`。
+   *
+   * 语义和定时调度器到点做的那件事完全相同，只是不等排期：
+   * - `full` 档（头条 + 全自动开关）：程序自己点「预览并发布」并核对作品列表；
+   * - `semi` 档（知乎 / 小红书 / 微信）：程序把标题正文配图填进编辑器，**浏览器窗口
+   *   留在前台**，最后那一下你点；
+   * - `draft` 档（抖音）：只给可粘贴的草稿包。
+   *
+   * 多平台串行：一条失败不影响其余（每个平台各自拉浏览器，并发会抢同一个上下文池）。
+   */
+  const publishNow = useCallback(async (row: ContentRow) => {
+    // 已发 / 已跳过的计划不再重跑：runPlanCore 不校验计划状态，重复调就是重复发文
+    const targets = row.plans.filter(p => p.state !== 'published' && p.state !== 'skipped')
+    if (targets.length === 0) {
+      setSendNote(row.plans.length === 0
+        ? '这篇还没有发布计划：先点上面的平台标签新建一条（选平台 + 账号）'
+        : '这篇的计划都已发布或已跳过，如需重发请先新建一条计划')
+      return
+    }
+    setSendingId(row.article.id)
+    setSendNote(null)
+    const msgs: string[] = []
+    try {
+      for (const p of targets) {
+        const label = PLATFORM_LABEL[p.platform] ?? p.platform
+        try {
+          const data = await apiPost<{ state: string }>('/api/media/plan/run', { planId: p.id })
+          msgs.push(data.state === 'published'
+            ? `${label}：已发布`
+            : data.state === 'awaiting-manual'
+              ? `${label}：已填好稿，请在浏览器窗口里点「发布」`
+              : `${label}：没能自动填稿，草稿包已备好（动态流里可复制粘贴）`)
+        } catch (e) {
+          msgs.push(`${label}：${e instanceof Error ? e.message : String(e)}`)
+        }
+      }
+      setSendNote(msgs.join('；'))
+      await load()
+    } finally {
+      setSendingId(null)
+    }
+  }, [load])
+
   /** 月历：当前查看的月份(默认本月，可前后翻看历史/未来)。 */
   const [cal, setCal] = useState(() => {
     const n = new Date()
@@ -834,6 +882,8 @@ export function ContentPage(props: {
         </div>
       </div>
 
+      {sendNote && <div className={s.tiny} style={{ marginBottom: 6 }}>{sendNote}</div>}
+
       <div className={s.tabChips}>
         {([
           ['articles', `文章库 ${rows.length}`],
@@ -916,6 +966,17 @@ export function ContentPage(props: {
                     >
                       {article.status === 'approved' ? '退回' : '通过审批'}
                     </button>
+                    {article.status === 'approved' && (
+                      <button
+                        className={s.chipBtn}
+                        type="button"
+                        disabled={sendingId === article.id || busyId === article.id}
+                        title="立刻按现有计划执行一次发布：能自动发的平台直接发；需要你点最后一下的平台会把浏览器窗口留在前台，内容已填好"
+                        onClick={() => { void publishNow(row) }}
+                      >
+                        {sendingId === article.id ? '发布中…' : '现在发'}
+                      </button>
+                    )}
                     <button
                       className={s.chipBtn}
                       type="button"

@@ -399,8 +399,9 @@ async function fillZhihuBody(
 
 export const zhihuAdapter: PublishAdapter = {
   platform: 'zhihu',
-  // 半自动发布（内容入编辑器、最终那一下由用户点）：与头条同一档，不是「草稿优先」
-  autoPublish: true,
+  // 半自动：填题/正文/图进编辑器，最终那一下由用户点（知乎红线：程序不点含「发布」的按钮）
+  publishMode: 'semi',
+  releaseActionLabel: '发布',
 
   async ensureLogin(account, opts: AdapterOptions, hooks?: LoginHooks) {
     hooks?.onProgress?.({ stage: 'launching', message: '正在拉起托管浏览器…' })

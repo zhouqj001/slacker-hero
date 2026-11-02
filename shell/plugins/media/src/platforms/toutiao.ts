@@ -525,6 +525,10 @@ async function findPublishedWork(
 
 export const toutiaoAdapter: PublishAdapter = {
   platform: 'toutiao',
+  // 四个平台里唯一能自己点发布的（`clickPreviewPublish` + 作品管理页核验）。
+  // 默认仍是半自动：只有 config.publish.autoRelease 打开、且封面已就绪才真的点。
+  publishMode: 'full',
+  releaseActionLabel: '预览并发布',
 
   async ensureLogin(account, opts: AdapterOptions, hooks?: LoginHooks) {
     hooks?.onProgress?.({ stage: 'launching', message: '正在拉起托管浏览器…' })

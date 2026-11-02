@@ -1,13 +1,18 @@
 /**
- * 微信公众号 adapter（M4）：扫码登录永续 → 新建图文 → 填题/文 → 存草稿。
- * 默认绝不自动群发（config.publish.wechatDirectSend 仅影响提示，M4 不实现
- * 自动点群发——群发需封面+管理员确认）。
+ * 微信公众号 adapter：扫码登录永续 → 新建图文 → 填题/文 → 存草稿 → **交人工点发表**。
+ *
+ * 程序绝不代点「发表/群发」：群发需要管理员在微信里确认，且点错一次就是真发给
+ * 全部粉丝。所以填完把浏览器窗口留在前台（withPage 的 keepOpen），用户点完由
+ * `confirmManualPublish` 轮询后台「已发表」列表核对。
+ *
+ * 注意返回状态：存草稿成功**不等于**发布成功，`publish` 返回的是 `awaiting-manual`。
+ * 早期实现返回 success，导致计划直接记 published、配额 +1，而用户手里其实只有草稿。
  *
  * selector 全部收敛为顶部候选表（DOM 改版只改这里）；任一关键节点
  * 找不到即抛 DOM_CHANGED，由路由层落降级链（草稿包 + 粘贴引导）。
  */
 import type { BrowserContext, Frame, Locator, Page } from 'playwright-core'
-import { browserPool } from './browser.ts'
+import { browserPool, restoreUserTab } from './browser.ts'
 import { mdToHtml } from './markdown.ts'
 import { probeLogin, waitForLogin, type LoginHooks } from './login.ts'
 import { PublishError, type AdapterOptions, type PublishAdapter, type PublishJob, type PublishOutcome } from './types.ts'
@@ -34,6 +39,9 @@ const SAVE_DRAFT_SELECTORS = [
 ]
 /** 风控/异常文案。 */
 const RISK_RE = /风控|安全验证|操作异常|环境异常/
+/** 后台确认轮询间隔与总时长（与知乎/小红书/头条同一套节奏）。 */
+const CONFIRM_INTERVAL_MS = 20_000
+const CONFIRM_TIMEOUT_MS = 10 * 60 * 1000
 
 async function firstVisible(page: Page, selectors: string[], timeout = STEP_TIMEOUT_MS): Promise<Locator | null> {
   const deadline = Date.now() + timeout
@@ -77,6 +85,9 @@ function editorFrame(page: Page): Frame | null {
 
 export const wechatAdapter: PublishAdapter = {
   platform: 'wechat',
+  // 半自动：填题/正文并保存草稿，**群发那一下必须人来点**（群发需管理员在微信里确认）
+  publishMode: 'semi',
+  releaseActionLabel: '发表',
 
   async ensureLogin(account, opts: AdapterOptions, hooks?: LoginHooks) {
     hooks?.onProgress?.({ stage: 'launching', message: '正在拉起托管浏览器…' })
@@ -99,7 +110,11 @@ export const wechatAdapter: PublishAdapter = {
   async publish(job: PublishJob, opts: AdapterOptions): Promise<PublishOutcome> {
     const { account, article } = job
     const draftPackage = wechatAdapter.draftExport(job)
+    // 平台侧落库的标题（微信标题上限 64 字），后台确认轮询拿它做匹配
+    const title = article.title.slice(0, 64)
 
+    // focus + keepOpen：填完必须把窗口留在前台，否则「你手动点发表」无从谈起
+    // （原先只传 fn，窗口填完就 close，用户只能自己去后台翻草稿箱）。
     return browserPool.withPage(account.id, opts, async (page: Page): Promise<PublishOutcome> => {
       // 1) 进后台拿 token
       await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 })
@@ -116,7 +131,7 @@ export const wechatAdapter: PublishAdapter = {
       // 3) 标题
       const titleLoc = await firstVisible(page, TITLE_SELECTORS)
       if (!titleLoc) throw new PublishError('DOM_CHANGED', '编辑器标题输入框未出现，可能平台改版', draftPackage)
-      await titleLoc.fill(article.title.slice(0, 64))
+      await titleLoc.fill(title)
 
       // 4) 正文（ueditor iframe contenteditable body）
       await page.waitForTimeout(2000)
@@ -135,13 +150,64 @@ export const wechatAdapter: PublishAdapter = {
         throw new PublishError('RISK_CONTROL', '平台要求安全验证，已暂停转人工', draftPackage)
       }
 
-      // 5) 存草稿（M4 不自动群发）
-      if (opts.wechatDirectSend) {
-        // 即使开了直发，M4 也只到草稿，提示人工群发
-        return saveDraft(page, draftPackage, true)
+      // 5) 存草稿保底（内容落库不丢），**不点发表/群发**——那一下留给人
+      const saved = await saveDraft(page, draftPackage, opts.wechatDirectSend, title)
+      return saved
+    }, true, true)
+  },
+
+  /**
+   * 后台确认：轮询「已发表」列表，看《标题》是否真的发出去了。
+   *
+   * 关键防误判：草稿箱和已发表是**两个页面**，草稿箱里同样有标题。所以先看页面
+   * 自己的标题栏判定落在哪个列表——**不在「已发表」就一律 null**，宁可转人工回填。
+   * 这也是它和「存草稿成功 = 发布成功」旧实现的分界线（后者会把草稿当已发）。
+   *
+   * 轮询标签页在后台打开，开之前先把用户的编辑器换回前台，不抢视线。
+   */
+  async confirmManualPublish(account, opts, expected) {
+    const context = await browserPool.contextFor(account.id, opts)
+    const page = await context.newPage()
+    try {
+      await restoreUserTab(context, page, /mp\.weixin\.qq\.com/)
+      await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+      const token = extractToken(page.url())
+      if (!token) {
+        console.info('[media/wechat] 确认轮询取不到 token，转人工')
+        return null
       }
-      return saveDraft(page, draftPackage, false)
-    })
+      // list_ex + type=9 = 图文消息；begin/count 只取最近 10 篇
+      const listUrl = `https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_list&action=list_ex&begin=0&count=10&type=9&token=${token}&lang=zh_CN`
+      const deadline = Date.now() + CONFIRM_TIMEOUT_MS
+      while (Date.now() < deadline) {
+        try {
+          await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+          await page.waitForTimeout(3000)
+          const text = await page.locator('body').innerText().catch(() => '')
+          if (/安全验证|操作异常|环境异常/.test(text)) {
+            console.info('[media/wechat] 确认轮询触发安全验证，转人工')
+            return null
+          }
+          // 落在草稿箱（或权限不足提示）时页面里没有「已发表」字样 —— 绝不在这里报成功
+          if (!/已发表|已群发/.test(text)) {
+            console.info('[media/wechat] 确认轮询未落在已发表列表（可能是草稿箱），转人工')
+            return null
+          }
+          if (text.includes(expected.title)) {
+            return { note: `公众号后台「已发表」列表检出《${expected.title}》` }
+          }
+        } catch (err) {
+          console.info('[media/wechat] 确认轮询取列表失败（继续等）：', err instanceof Error ? err.message : String(err))
+        }
+        await page.waitForTimeout(CONFIRM_INTERVAL_MS)
+      }
+      return null
+    } catch (err) {
+      console.info('[media/wechat] 确认轮询异常，转人工:', err instanceof Error ? err.message : String(err))
+      return null
+    } finally {
+      await page.close().catch(() => {})
+    }
   },
 
   draftExport(job: PublishJob) {
@@ -211,11 +277,19 @@ export const wechatAdapter: PublishAdapter = {
   },
 }
 
-/** 点保存草稿并等待；点不到按钮 → DOM_CHANGED 降级。 */
+/**
+ * 点保存草稿并等待；点不到按钮 → DOM_CHANGED 降级。
+ *
+ * 返回 `awaiting-manual` 而**不是** `success`。这里只把内容存进了草稿箱，平台侧
+ * 并没有发出——旧实现返回 success，于是计划直接记 `published`、`publishTotal` 与
+ * `sentToday` 各 +1，可用户看到的其实只是草稿：统计和日配额双双失真，而且
+ * 「发布记录」里会躺着一条永远不会有的文章链接。
+ */
 async function saveDraft(
   page: Page,
   draftPackage: Record<string, string>,
   directSendEnabled: boolean,
+  title: string,
 ): Promise<PublishOutcome> {
   const btn = await firstVisible(page, SAVE_DRAFT_SELECTORS)
   if (!btn) throw new PublishError('DOM_CHANGED', '未找到「保存草稿」按钮，可能平台改版', draftPackage)
@@ -225,12 +299,12 @@ async function saveDraft(
   if (await detectRisk(page)) {
     throw new PublishError('RISK_CONTROL', '保存时触发安全验证，转人工处理', draftPackage)
   }
-  return {
-    state: 'success',
-    note: directSendEnabled
-      ? '已保存为草稿；直发开关已开但自动群发未启用，请到后台确认群发'
-      : '已保存为公众号草稿，请到后台预览后群发',
-  }
+  const notes = ['标题与正文已填进公众号后台，并保存为草稿']
+  notes.push(directSendEnabled
+    ? '「直发」开关已开，但群发需要管理员在微信里确认，程序不代点：请在浏览器窗口里点「发表」'
+    : '请在浏览器窗口里点「发表」（旧版叫「群发」）；页面若已跳到草稿箱，从列表点开刚存的那篇再发表')
+  notes.push(`程序会在后台每 ${CONFIRM_INTERVAL_MS / 1000} 秒核对一次「已发表」列表，确认发出后自动记录链接；${CONFIRM_TIMEOUT_MS / 60_000} 分钟内没等到就转人工回填`)
+  return { state: 'awaiting-manual', expectedTitle: title, draftPackage, note: notes.join('；') }
 }
 
 import { toutiaoAdapter } from './toutiao.ts'

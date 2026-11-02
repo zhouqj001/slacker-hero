@@ -274,8 +274,9 @@ async function openNotesAndScrape(page: Page): Promise<{ title: string; url?: st
 
 export const xiaohongshuAdapter: PublishAdapter = {
   platform: 'xiaohongshu',
-  // 半自动发布（内容入发布器、最终那一下由用户点）：与知乎/头条同一档，不是「草稿优先」
-  autoPublish: true,
+  // 半自动：内容入发布器，最终那一下由用户点（与知乎/头条同一档）
+  publishMode: 'semi',
+  releaseActionLabel: '发布',
 
   async ensureLogin(account, opts: AdapterOptions, hooks?: LoginHooks) {
     hooks?.onProgress?.({ stage: 'launching', message: '正在拉起托管浏览器…' })

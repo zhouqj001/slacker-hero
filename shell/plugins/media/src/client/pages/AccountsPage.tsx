@@ -24,7 +24,41 @@ const STATUS_BADGE: Record<string, string> = {
   expired: `${s.badge} ${s.badgeWarn}`,
   disabled: `${s.badge} ${s.badgeNeutral}`,
 }
-const PLATFORM_TONE: Record<string, string> = { wechat: '#07c160', toutiao: '#fe2c55', zhihu: '#0066ff', xiaohongshu: '#ff2442' }
+const PLATFORM_TONE: Record<string, string> = { wechat: '#07c160', toutiao: '#fe2c55', zhihu: '#0066ff', xiaohongshu: '#ff2442', douyin: '#161823' }
+
+/**
+ * 账号卡的发布能力说明。
+ *
+ * 以前这里是一句通吃的「该平台走「草稿优先」，自动发布未接入，发布需人工确认」，
+ * 但四个平台其实是三种完全不同的状况（见 platforms/types.ts 的 PublishMode）：
+ * 抖音是连填都不填、微信填完存草稿、头条则是**唯一能全自动**的那个却被这句话
+ * 说成「未接入」。所以按 publishMode 分三档给三句话，别再把它们压成一句。
+ */
+function publishNote(a: Account): string | null {
+  if (a.status !== 'active') return '未登录，当前无法发布'
+  const label = a.actionLabel ?? '发布'
+  if (a.publishMode === 'full') {
+    return `全自动：程序填完稿会自己点「${label}」，再核对后台列表确认真的发出`
+  }
+  if (a.publishMode === 'semi') {
+    // 头条这类「能力上能全自动、但开关没开」的，要明确告诉用户开关在哪
+    if (a.publishModeMax === 'full') {
+      return `可全自动，但「全自动发布」开关没开：当前是填好稿、等你点「${label}」`
+    }
+    return `半自动：程序把标题、正文、配图填进编辑器并留在前台，最后一步「${label}」由你点；发出后自动记录链接`
+  }
+  if (a.publishMode === 'draft') {
+    return '仅导出草稿包：该平台没有稳定的投稿入口，程序不代为填稿，需你打开后台粘贴'
+  }
+  return null
+}
+
+/** 能力说明的一行渲染（没有话要说就整行不出现）。 */
+function PublishNoteLine({ a }: { a: Account }) {
+  const note = publishNote(a)
+  if (!note) return null
+  return <div className={s.acctNote}>{note}</div>
+}
 
 /** 数字显示：没采到就显示「—」，绝不显示 0（0 和「没这个数」是两回事）。 */
 function fmtNum(v: number | undefined): string {
@@ -570,14 +604,8 @@ export function AccountsPage(props: {
               </div>
             )}
 
-            {/* ④ 需要人处理的状态，合成一行（不再两条独立提示各占一行） */}
-            {(a.status !== 'active' || (a.status === 'active' && !a.canPublish)) && (
-              <div className={s.acctNote}>
-                {a.status !== 'active'
-                  ? '未登录，当前无法发布'
-                  : '该平台走「草稿优先」，自动发布未接入，发布需人工确认'}
-              </div>
-            )}
+            {/* ④ 需要人处理的状态 / 当前发布档位，合成一行 */}
+            <PublishNoteLine a={a} />
 
             {/* ⑤ 操作：只留主操作 + 更多（其余收进第二行，避免一排七个按钮） */}
             <div className={s.acctOps}>

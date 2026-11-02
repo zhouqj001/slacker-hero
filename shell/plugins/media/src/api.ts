@@ -57,7 +57,8 @@ import {
   articleAssetDir,
 } from './workspace.ts'
 import { getAdapter } from './platforms/wechat.ts'
-import { PublishError, type Account, type AccountWork, type PublishAdapter } from './platforms/types.ts'
+import { PublishError, type Account, type AccountWork, type PublishAdapter, type PublishMode } from './platforms/types.ts'
+import { effectivePublishMode as modeOf } from './platforms/publish-mode.ts'
 
 /** dsh sessionController 服务最小结构面（仅用到的能力；运行时由 inject 注入，不引入类型包依赖）。 */
 interface MediaSessionController {
@@ -531,6 +532,13 @@ function effectiveAutoRelease(domain: MediaDomain, config: MediaConfig): boolean
   return typeof v === 'boolean' ? v : config.publish.autoRelease
 }
 
+/**
+ * 本次执行真正走哪一档发布（纯函数在 platforms/publish-mode.ts，便于单测）。
+ */
+function effectivePublishMode(adapter: PublishAdapter, autoRelease: boolean): PublishMode {
+  return modeOf(adapter.publishMode, autoRelease)
+}
+
 /** 适配器选项（Config.publish → adapter opts）。 */
 function adapterOpts(config: MediaConfig, autoRelease = config.publish.autoRelease) {
   return {
@@ -644,6 +652,9 @@ export async function runPlanCore(
       planId: plan.id,
       platform: plan.platform,
       accountId: account.id,
+      // 「最终那一下」在后台叫什么：微信是「发表」，知乎/小红书/头条是「发布」。
+      // 存进记录而不是让前端按平台猜，文案只有一处事实源。
+      actionLabel: adapter.releaseActionLabel ?? '发布',
       ...rec,
       publishedAt: rec.state === 'success' ? Date.now() : null,
     })
@@ -652,8 +663,8 @@ export async function runPlanCore(
 
   try {
     // 登录态失效即停：账号置 expired，计划回 approved 等人工重扫，绝不重试。
-    // 草稿优先平台（autoPublish=false）跳过登录校验，直接产出降级草稿包。
-    if (adapter.autoPublish !== false) {
+    // draft 档（抖音）连填稿都不做，跳过登录校验直接产出降级草稿包。
+    if (adapter.publishMode !== 'draft') {
       const loggedIn = await adapter.checkLogin(account, opts)
       if (!loggedIn) {
         await domain.table('account').update(account.id, (current) => ({
@@ -2565,11 +2576,15 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     methods: ['GET'],
     requestBody: 'buffered',
     fetch: async () => {
+      const autoRelease = effectiveAutoRelease(domain, config)
       const list = [...domain.table('account').entries()].map(([, v]) => v)
         .sort((a, b) => b.createdAt - a.createdAt)
         .map(a => {
           const hist = publishHistory(domain, a.id)
           const period = a.cadence?.period ?? 'week'
+          const adapter = getAdapter(a.platform)
+          // 本次真正能走到哪一档（头条要开关打开才是 full）
+          const mode = adapter ? effectivePublishMode(adapter, autoRelease) : null
           return {
             ...a,
             sentToday: sentToday(domain, a.id),
@@ -2577,7 +2592,13 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
             dailyLimitSelf: a.dailyLimit,
             publishTotal: hist.total,
             lastPublishedAt: hist.lastAt,
-            canPublish: a.status === 'active' && getAdapter(a.platform)?.autoPublish === true,
+            // 能力分三档：full=程序自己发（需开关）/ semi=程序填稿、你点最后一下 / draft=只给草稿包
+            publishMode: mode,
+            publishModeMax: adapter?.publishMode ?? null,
+            // 最终那个按钮在后台叫什么（微信「发表」、其它「发布」），前端只用它拼文案
+            actionLabel: adapter?.releaseActionLabel ?? '发布',
+            // 「能发」= 登录正常 + 程序至少能替你填稿；draft 档连填都不填，不算能发
+            canPublish: a.status === 'active' && mode !== null && mode !== 'draft',
             // 发布目标达成率：周期标签 + 本期真实成功发布数（没定目标也给，前端自行决定显不显示）
             periodLabel: periodStart(period).label,
             periodPublished: publishedInPeriod(domain, a.id, period),

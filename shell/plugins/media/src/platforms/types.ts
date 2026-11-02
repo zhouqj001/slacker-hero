@@ -46,8 +46,10 @@ export type DraftPackage = Record<string, string>
 /** 发布结果。 */
 export interface PublishOutcome {
   /**
-   * success=平台侧已保存（微信为草稿）；degraded-manual=失败转人工；
+   * success=平台侧真的发出了（或平台明确接受）；degraded-manual=失败转人工；
    * awaiting-manual=半自动：内容已填进编辑器，等用户在浏览器里点最终发布。
+   *
+   * **存草稿不算 success**：微信只到草稿就是 awaiting-manual，草稿仍有待人工发表。
    */
   state: 'success' | 'degraded-manual' | 'awaiting-manual'
   /** 成功后的文章链接（草稿阶段可为空）。 */
@@ -89,13 +91,30 @@ export interface LoginHooks {
   signal?: AbortSignal
 }
 
+/**
+ * 发布能力档位。**必填**——原先 `autoPublish?: boolean` 是可选的，漏声明的
+ * 平台（头条、微信）被 `=== true` 判成「不支持自动发布」，于是唯一能全自动的
+ * 头条在账号页显示「自动发布未接入」，反了。改成必填枚举后，新增平台必须显式
+ * 想清楚自己是哪一档，TypeScript 会当场报错。
+ *
+ * - `full`：程序填稿并点最终发布按钮，再核验作品列表（目前只有头条，且需开关）
+ * - `semi`：程序把标题/正文/图填进编辑器，**最终那一下留给人**，后台轮询核验
+ * - `draft`：连填稿都不做，只产出可粘贴的草稿包
+ */
+export type PublishMode = 'full' | 'semi' | 'draft'
+
 export interface PublishAdapter {
   readonly platform: PlatformId
   /**
-   * 是否支持自动发布。`false` = 草稿优先平台（风控强/无稳定接口），
-   * 调用方会跳过登录校验直接取降级草稿包，避免无谓拉起浏览器。
+   * 发布能力档位。`draft` 档调用方会跳过登录校验直接取降级草稿包，
+   * 避免为一次注定要人工粘贴的发布白拉一个浏览器。
    */
-  readonly autoPublish?: boolean
+  readonly publishMode: PublishMode
+  /**
+   * 该平台「最终发布」那一下在后台叫什么（群发 / 发布 / 发表）。
+   * 只用于文案：微信是「群发」，知乎/小红书/头条是「发布」。
+   */
+  readonly releaseActionLabel?: string
   /**
    * 拉起有头浏览器打开登录页，等待人工扫码；登录态永续落在
    * 浏览器 profile 目录。超时未登录抛 LOGIN_EXPIRED，用户取消抛 LOGIN_CANCELLED。

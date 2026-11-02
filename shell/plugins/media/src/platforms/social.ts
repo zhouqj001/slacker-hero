@@ -39,6 +39,11 @@ export interface DraftFirstSpec {
   label: string
   /** 创作中心地址（登录页也在此）。 */
   creatorUrl: string
+  /**
+   * 草稿包「打开后台」的落点。默认用创作中心首页，但直达发布页能省掉
+   * 用户在后台里找入口那一步（抖音创作中心首页是数据中心，不是发布页）。
+   */
+  draftUrl?: string
   /** 默认话题前缀（标题提不出词时用）。 */
   tagPrefix: string
   /** 草稿粘贴指引。 */
@@ -48,6 +53,7 @@ export interface DraftFirstSpec {
 /** 构造一个「草稿优先」适配器。 */
 export function createDraftFirstAdapter(spec: DraftFirstSpec): PublishAdapter {
   const { platform, label, creatorUrl } = spec
+  const openUrl = spec.draftUrl ?? creatorUrl
 
   const draftOf = (job: PublishJob): DraftPackage => {
     const { article, plan } = job
@@ -58,15 +64,16 @@ export function createDraftFirstAdapter(spec: DraftFirstSpec): PublishAdapter {
       bodyMd: version,
       bodyHtml: mdToHtml(version || article.title),
       topics: suggestTopics(spec, article.title),
-      openUrl: creatorUrl,
+      openUrl,
       hint: spec.hint,
     }
   }
 
   return {
     platform,
-    // 草稿优先：publish 必然抛错，不需要登录校验（避免无谓拉浏览器）
-    autoPublish: false,
+    // draft 档：publish 必然抛错，不需要登录校验（避免为一次注定人工粘贴的发布白拉浏览器）
+    publishMode: 'draft',
+    releaseActionLabel: '发布',
 
     async ensureLogin(account: Account2, opts: AdapterOptions, hooks?: LoginHooks) {
       hooks?.onProgress?.({ stage: 'launching', message: '正在拉起托管浏览器…' })
@@ -108,6 +115,8 @@ export const douyinAdapter: PublishAdapter = createDraftFirstAdapter({
   platform: 'douyin',
   label: '抖音',
   creatorUrl: 'https://creator.douyin.com/',
+  // 首页是数据中心，不是发布页；直达上传页，少一步「在后台里找入口」
+  draftUrl: 'https://creator.douyin.com/creator-micro/content/upload',
   tagPrefix: '涨知识',
-  hint: '抖音以视频为主：本工具当前只产出图文的草稿包，建议把「口播脚本」拍成视频后发布；如需图文，可在创作中心选择「图文」发布并粘贴标题与正文。',
+  hint: '抖音图文必须配图才能发：在打开的页面切到「发布图文」→ 先传 1 张图 → 粘贴标题（≤30 字）与正文 → 点「发布」。没有配图时，用同一篇的口播稿拍成视频更合适。',
 })
