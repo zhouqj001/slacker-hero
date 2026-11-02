@@ -1,0 +1,40 @@
+--- a/dsh-app-boot/lib/index.js
++++ b/dsh-app-boot/lib/index.js
+@@ -3456,7 +3456,10 @@
+ 		}]
+ 	]);
+ }
+-const bootstrapIncludes = /* @__PURE__ */ new WeakMap();
++/* slacker-hero hotfix: one process-wide registry, shared by every copy of this
++ * module (dsh's cascaded internal loader gives the boot bundle and the profile
++ * plugins separate module instances of the same URL). */
++const bootstrapIncludes = globalThis.__dshBootstrapIncludes ??= /* @__PURE__ */ new WeakMap();
+ const userPatchesSchema = entryListSchema;
+ /** Apply one complete patch generation and wait for Loader activation diagnostics.
+ * @param ctx Booted root context.
+@@ -3466,8 +3469,23 @@
+ * @returns Diagnostics for unchanged pre-existing inactive entries; new or changed failures reject.
+ */
+ async function reconcileProfilePatches(ctx, patches, binName, requiredIds = []) {
+-	const entry = bootstrapIncludes.get(ctx);
+-	if (entry === void 0) throw new Error(`${binName}: profile reload requires the root Include entry`);
++	let entry = bootstrapIncludes.get(ctx);
++	/* slacker-hero hotfix: the registry is keyed by the boot root, but settings-
++	 * service writes and HMR reconcile can hand in a descendant context. Walk up
++	 * to the root, then fall back to the loader's own root Include row. */
++	if (entry === void 0) entry = bootstrapIncludes.get(ctx?.root);
++	if (entry === void 0) {
++		try {
++			const loader = ctx.get?.("loader");
++			const rows = typeof loader?.entries === "function" ? loader.entries() : void 0;
++			entry = Array.isArray(rows)
++				? rows.find((row) => row?.options?.id === "include" && row?.options?.name === "cordis:include")
++				: loader?.resolve?.("include");
++		} catch {
++			entry = void 0;
++		}
++	}
++	if (entry === void 0 || (entry?.options?.name ?? entry?.name) !== "cordis:include") throw new Error(`${binName}: profile reload requires the root Include entry`);
+ 	const previousFailures = (await inactiveEntries(ctx)).map((failure) => ({
+ 		...failure,
+ 		diagnostic: inactiveDiagnostic(failure),

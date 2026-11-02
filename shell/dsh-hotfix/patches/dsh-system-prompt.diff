@@ -1,0 +1,43 @@
+--- a/dsh-system-prompt/lib/index.js
++++ b/dsh-system-prompt/lib/index.js
+@@ -175,6 +175,27 @@
+ 	}
+ 	return result + text.slice(last);
+ }
++/**
++ * slacker-hero hotfix (dsh 0.2.0-rc.2): same-name inserts overwrite instead of
++ * throwing, so a second owner (another agent, or a reload that re-registers the
++ * shared global layer) cannot abort session creation. The undo only removes the
++ * entry while it still holds the value this insertion wrote, so a superseded
++ * owner's disposal is a no-op.
++ */
++var ReplaceableEntries = class extends NamedEntries {
++	insert(name, value) {
++		const data = this.data;
++		data.set(name, value);
++		let active = true;
++		return () => {
++			if (!active) return;
++			active = false;
++			if (data.get(name) !== value) return;
++			data.delete(name);
++			if (data.size === 0 && this.data === data) this.data = /* @__PURE__ */ new Map();
++		};
++	}
++};
+ /** All prompt registrations owned by one global or scoped layer. */
+ var PromptLayer = class {
+ 	sections;
+@@ -187,9 +208,9 @@
+ 	* @param scope - the scoped owner, or `undefined` for global registrations.
+ 	*/
+ 	constructor(scope) {
+-		this.sections = new NamedEntries((name) => /* @__PURE__ */ new Error(scope === void 0 ? `prompt section "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)` : `prompt section "${name}" is already registered in this scope`));
+-		this.contexts = new NamedEntries((name) => /* @__PURE__ */ new Error(scope === void 0 ? `prompt context "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)` : `prompt context "${name}" is already registered in this scope`));
+-		this.variables = new NamedEntries((name) => /* @__PURE__ */ new Error(scope === void 0 ? `prompt variable "${name}" is already registered (for a per-agent value, register through that agent's \`agent.ctx\` instead)` : `prompt variable "${name}" is already registered in this scope`));
++		this.sections = new ReplaceableEntries((name) => /* @__PURE__ */ new Error(scope === void 0 ? `prompt section "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)` : `prompt section "${name}" is already registered in this scope`));
++		this.contexts = new ReplaceableEntries((name) => /* @__PURE__ */ new Error(scope === void 0 ? `prompt context "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)` : `prompt context "${name}" is already registered in this scope`));
++		this.variables = new ReplaceableEntries((name) => /* @__PURE__ */ new Error(scope === void 0 ? `prompt variable "${name}" is already registered (for a per-agent value, register through that agent's \`agent.ctx\` instead)` : `prompt variable "${name}" is already registered in this scope`));
+ 	}
+ 	/** @returns whether this layer owns no prompt registrations. */
+ 	isEmpty() {

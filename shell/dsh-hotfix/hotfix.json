@@ -1,0 +1,20 @@
+{
+  "upstreamVersion": "0.2.0-rc.2",
+  "packages": {
+    "dsh-app-boot": {
+      "reason": "bootstrap Include 注册表跨副本共享 + 从后代 ctx 兜底解析",
+      "pristineSha256": "234db45e1b3f8c683b5bc1f551948b2a2ec52a6468c7b6937725a23f1c0e0d96",
+      "patchedSha256": "e04f632f0f66038bd2ca073cff254982157dec12d88411e2689b0f84e1a30690"
+    },
+    "dsh-system-prompt": {
+      "reason": "per-agent 同名 prompt 注册改为覆盖，修「建会话失败」",
+      "pristineSha256": "ff422afac6ba85f89afa985d921aed0b603feb354a05a549c48eae04cf0d2f57",
+      "patchedSha256": "ed7ff5989495c4584f706b1edc8e2672162d9c1ee3d6acfc9b3e17b98918ee03"
+    },
+    "dsh-scope": {
+      "reason": "scope 身份跨副本共享（Symbol.for + globalThis WeakMap）",
+      "pristineSha256": "2829df71d76e08941457d4dd173eac60783e55354921137c8b75e8b5c0d2ecca",
+      "patchedSha256": "b7359a82310c35c7b61ffdcfdf25d6bc08c37d2b3c53e25b31a09122a72c7727"
+    }
+  }
+}

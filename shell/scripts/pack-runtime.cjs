@@ -86,6 +86,11 @@ function run (cmd, args, cwd) {
   if (r.status !== 0) fail(`command failed (${cmd}): exit ${r.status}`);
 }
 
+/** Re-apply the local dsh hotfixes (see shell/dsh-hotfix/README.md). */
+function syncHotfix () {
+  run(process.execPath, [path.join(shellDir, 'scripts', 'sync-hotfix.cjs')], shellDir);
+}
+
 /** Download url -> file (follows redirects; nodejs.org does not redirect but stay safe). */
 function download (url, dest) {
   return new Promise((resolve, reject) => {
@@ -359,6 +364,11 @@ async function main () {
     log('installing dsh runtime deps (npm install, one-time)...');
     run('npm', ['install', '--no-audit', '--no-fund'], runtimeDir);
   }
+
+  // 2b. dsh 本地补丁。必须赶在第 6 步算指纹、把 vendor 的 node_modules 拷进
+  //     resources 之前盖好：`npm install` 会把补丁还原成上游版本，而安装包里
+  //     跑的是这份拷贝 —— 漏了它，用户装出来的版本第二个会话就创建不出来。
+  syncHotfix();
 
   // 3. Bundle the built plugins into the template (deps/*.tgz, package.json
   //    file:./deps/...) so the hoisted install below locks that graph — the

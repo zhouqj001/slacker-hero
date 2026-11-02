@@ -1,0 +1,23 @@
+--- a/dsh-scope/lib/index.js
++++ b/dsh-scope/lib/index.js
+@@ -226,9 +226,9 @@
+ * @module @deepseek-ai/dsh-scope
+ */
+ /** Context tag written by {@link createScope}. */
+-const kScope = Symbol("dsh.scope");
++const kScope = Symbol.for("dsh.scope");
+ /** The key associated with each carrier. Presence distinguishes an unkeyed carrier from a non-carrier. */
+-const carrierKeys = /* @__PURE__ */ new WeakMap();
++const carrierKeys = globalThis.__dshScopeCarrierKeys ??= /* @__PURE__ */ new WeakMap();
+ /**
+ * The enclosing scope of each key. One relation powers both directions of
+ * scope nesting: registration views inherit DOWN the chain (a child scope
+@@ -236,7 +236,7 @@
+ * extends UP it (a listener tagged with an ancestor receives events dispatched
+ * to a descendant key — {@link scopeTarget}).
+ */
+-const scopeParents = /* @__PURE__ */ new WeakMap();
++const scopeParents = globalThis.__dshScopeParents ??= /* @__PURE__ */ new WeakMap();
+ /** Cycle-checked write shared by the bind and every rebind. */
+ function linkScopeParent(key, parent) {
+ 	for (let cursor = parent; cursor !== void 0; cursor = scopeParents.get(cursor)) if (cursor === key) throw new Error("dsh-scope: scope parent link would form a cycle");

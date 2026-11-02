@@ -4,6 +4,11 @@
   "private": true,
   "scripts": {
     "tauri": "tauri",
-    "installer": "tauri build --target x86_64-pc-windows-gnu"
+    "installer": "tauri build --target x86_64-pc-windows-gnu",
+    "deploy:plugin": "node scripts/deploy-plugin.cjs",
+    "sync:hotfix": "node scripts/sync-hotfix.cjs",
+    "check:hotfix": "node scripts/sync-hotfix.cjs --check",
+    "snapshot:profile": "node scripts/snapshot-profile.cjs",
+    "check:profile": "node scripts/snapshot-profile.cjs --check"
   }
 }
