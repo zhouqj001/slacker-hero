@@ -180,6 +180,198 @@ fn guard_skin_state(home: &std::path::Path) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// storages 快照
+// ---------------------------------------------------------------------------
+
+/** 快照保留天数。 */
+const STORAGES_BACKUP_KEEP_DAYS: u64 = 7;
+
+/** 快照跳过的顶层子目录：纯缓存，实测占 storages 体积六成，没有恢复价值。 */
+const STORAGES_BACKUP_SKIP: &[&str] = &["session_projcache"];
+
+/** days since 1970-01-01 → (年, 月, 日)。Howard Hinnant 的 civil_from_days。 */
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/** Unix 秒 → ("20261102", "153712")。只用于目录名与过期比较，UTC 取整即可。 */
+fn stamp_from_unix(secs: u64) -> (String, String) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    (
+        format!("{y:04}{m:02}{d:02}"),
+        format!("{:02}{:02}{:02}", rem / 3600, (rem % 3600) / 60, rem % 60),
+    )
+}
+
+/** 收集 storages 下每个文件的 (相对路径, 字节数, mtime)，排序后哈希成指纹。
+ *
+ *  mtime 也参与哈希：同尺寸重写（JSON 覆盖保存很常见）同样能被识别为「变过」，
+ *  只看 size + 文件数会漏掉「改了一个字段」这种最常见的写入。 */
+fn storages_fingerprint(root: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    fn walk(dir: &std::path::Path, rel: &std::path::Path, acc: &mut Vec<(String, u64, u128)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if rel.as_os_str().is_empty()
+                && STORAGES_BACKUP_SKIP.iter().any(|s| *s == file_name.as_ref())
+            {
+                continue;
+            }
+            let child_rel = rel.join(file_name.as_ref());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => walk(&entry.path(), &child_rel, acc),
+                Ok(t) if t.is_file() => {
+                    let meta = entry.metadata().ok();
+                    let len = meta.as_ref().map(std::fs::Metadata::len).unwrap_or(0);
+                    let mtime = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    acc.push((child_rel.to_string_lossy().into_owned(), len, mtime));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    walk(root, std::path::Path::new(""), &mut items);
+    items.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (path, len, mtime) in &items {
+        path.hash(&mut hasher);
+        len.hash(&mut hasher);
+        mtime.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/** 递归复制（跳过 STORAGES_BACKUP_SKIP），返回复制的文件数。单文件失败只告警。 */
+fn copy_storages_tree(src: &std::path::Path, dst: &std::path::Path) -> u64 {
+    fn walk(src: &std::path::Path, dst: &std::path::Path, top: bool, copied: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if top && STORAGES_BACKUP_SKIP.iter().any(|s| *s == name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            let from = entry.path();
+            let to = dst.join(&name);
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if std::fs::create_dir_all(&to).is_ok() {
+                        walk(&from, &to, false, copied);
+                    }
+                }
+                Ok(t) if t.is_file() => match std::fs::copy(&from, &to) {
+                    Ok(_) => *copied += 1,
+                    Err(e) => eprintln!("[slacker] storages 备份跳过 {}: {e}", from.display()),
+                },
+                _ => {}
+            }
+        }
+    }
+    let mut copied = 0;
+    if std::fs::create_dir_all(dst).is_ok() {
+        walk(src, dst, true, &mut copied);
+    }
+    copied
+}
+
+/** 删掉超过保留天数的快照目录。目录名 storages-YYYYMMDD-HHMMSS，
+ *  yyyymmdd 是定长数字串，字典序即时间序，直接和截止日期比字符串。 */
+fn prune_storages_backups(root: &std::path::Path, now: u64) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let cutoff = stamp_from_unix(now.saturating_sub(STORAGES_BACKUP_KEEP_DAYS * 86_400)).0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(rest) = name.strip_prefix("storages-") else {
+            continue;
+        };
+        let Some(day) = rest.get(0..8) else { continue };
+        if day < cutoff.as_str() {
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(_) => println!("[slacker] 清理过期 storages 快照 {name}"),
+                Err(e) => eprintln!("[slacker] 清理快照 {name} 失败: {e}"),
+            }
+        }
+    }
+}
+
+/**
+ * dsh 启动前给 storages 拍一张快照。
+ *
+ * 为什么需要：`dsh-storage-json` 的 per-record 表在 version 与 descriptor 不符时
+ * **静默丢弃**记录（读作不存在，不报错、不写日志、没有迁移钩子），global 单文件
+ * 则直接抛 version-mismatch。writer 现存 751 条记录全是 version 2，某次升级把
+ * version 推到 3 之后用户看到的就是「书没了」，而现场已被那一次启动覆盖。
+ *
+ * 策略：内容指纹没变就跳过；变了才落一份 storages-YYYYMMDD-HHMMSS，保留 7 天。
+ * 调用点在 probe_running_dsh 之后 —— 已有实例在跑时不碰，避免和它抢同一批文件。
+ */
+fn backup_storages(home: &std::path::Path) {
+    let src = home.join("storages");
+    if !src.is_dir() {
+        return;
+    }
+    let root = home.join("backups");
+    let fingerprint = storages_fingerprint(&src);
+    let stamp_file = root.join(".last-fingerprint");
+    if std::fs::read_to_string(&stamp_file)
+        .map(|prev| prev.trim() == fingerprint.to_string())
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (day, clock) = stamp_from_unix(now);
+    // 目录名只精确到秒。同一秒内落两份（测试、或连续两次内容变更）就加序号，
+    // 否则第二份会并进第一份，把半新半旧的文件混在一个快照里。
+    let mut dst = root.join(format!("storages-{day}-{clock}"));
+    let mut seq = 1;
+    while dst.exists() {
+        seq += 1;
+        dst = root.join(format!("storages-{day}-{clock}-{seq}"));
+    }
+    let copied = copy_storages_tree(&src, &dst);
+    if copied == 0 {
+        eprintln!("[slacker] storages 快照没复制到文件，跳过指纹更新");
+        return;
+    }
+    match std::fs::write(&stamp_file, fingerprint.to_string()) {
+        Ok(_) => println!("[slacker] storages 快照 {copied} 个文件 → {}", dst.display()),
+        Err(e) => eprintln!("[slacker] storages 快照指纹写入失败: {e}"),
+    }
+    prune_storages_backups(&root, now);
+}
+
 /// Pinned TCP port for the dsh web server — keeps the webview origin stable
 /// across boots so its per-origin localStorage survives a restart.
 const PREFERRED_PORT_DSH_WEB: u16 = 39115;
@@ -1021,6 +1213,9 @@ fn spawn_dsh_web(app: &tauri::AppHandle) -> Result<String, String> {
         println!("[slacker] dsh web already running for this home; reusing it");
         return Ok(existing);
     }
+    // dsh 一启动就会重写 storages 里的 JSON；在它动手之前留一份可回滚的现场。
+    // 放在 probe 之后：已有实例在跑时它可能正在写，此时拍快照只会得到半成品。
+    backup_storages(&rt.home);
 
     #[cfg(target_os = "windows")]
     use std::os::windows::process::CommandExt;
@@ -3415,5 +3610,139 @@ mod outbound_guard_tests {
         ] {
             assert!(check_outbound_url(url).is_ok(), "应放行：{url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod storages_backup_tests {
+    use super::*;
+
+    /// 每个用例独占一个临时目录，避免并行测试互相踩。
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir()
+            .join(format!("slacker-backup-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn snapshots(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("storages-"))
+            .map(|e| e.path())
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn stamp_matches_known_dates() {
+        assert_eq!(stamp_from_unix(0), ("19700101".into(), "000000".into()));
+        assert_eq!(
+            stamp_from_unix(1_640_995_200), // 2022-01-01
+            ("20220101".into(), "000000".into())
+        );
+        // 闰日：civil_from_days 的年内偏移（mp/doy 那几步）在这天最容易算错。
+        assert_eq!(
+            stamp_from_unix(1_709_208_000), // 2024-02-29 12:00 UTC
+            ("20240229".into(), "120000".into())
+        );
+        assert_eq!(
+            stamp_from_unix(1_793_633_832), // 2026-11-02 15:37:12 UTC
+            ("20261102".into(), "153712".into())
+        );
+    }
+
+    #[test]
+    fn fingerprint_tracks_content_and_ignores_cache() {
+        let root = tmp_root("fp");
+        let storages = root.join("storages");
+        std::fs::create_dir_all(storages.join("writer/book")).unwrap();
+        std::fs::write(storages.join("writer/book/a.json"), "{\"v\":1}").unwrap();
+
+        let first = storages_fingerprint(&storages);
+        assert_eq!(first, storages_fingerprint(&storages), "同内容指纹必须稳定");
+
+        // 缓存目录不参与指纹：它天天在变，算进去等于每次启动都备份。
+        std::fs::create_dir_all(storages.join("session_projcache")).unwrap();
+        std::fs::write(storages.join("session_projcache/x.json"), "noise").unwrap();
+        assert_eq!(first, storages_fingerprint(&storages), "缓存目录不计入指纹");
+
+        // 同尺寸覆盖（7 字节换 7 字节）也必须识别 —— 只看 size 会漏掉最常见的
+        // 「改一个字段」写入，那正是要防的场景。
+        std::fs::write(storages.join("writer/book/a.json"), "{\"v\":2}").unwrap();
+        assert_ne!(first, storages_fingerprint(&storages), "内容变更必须改变指纹");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn backup_copies_skips_cache_and_is_idempotent() {
+        let home = tmp_root("backup");
+        let storages = home.join("storages");
+        std::fs::create_dir_all(storages.join("writer/book")).unwrap();
+        std::fs::write(storages.join("writer/book/a.json"), "{\"title\":\"x\"}").unwrap();
+        std::fs::create_dir_all(storages.join("session_projcache/sessions")).unwrap();
+        std::fs::write(storages.join("session_projcache/sessions/s.json"), "cache").unwrap();
+
+        let backups = home.join("backups");
+        backup_storages(&home);
+        let first = snapshots(&backups);
+        assert_eq!(first.len(), 1, "首次应落一份快照");
+        assert!(
+            first[0].join("writer/book/a.json").is_file(),
+            "业务数据要进快照"
+        );
+        assert!(
+            !first[0].join("session_projcache").exists(),
+            "缓存目录不进快照"
+        );
+
+        // 内容没变 → 第二次不该再落目录。
+        backup_storages(&home);
+        assert_eq!(snapshots(&backups).len(), 1, "未变化时应跳过");
+
+        // 变了 → 再落一份（同一秒内靠序号区分）。
+        std::fs::write(storages.join("writer/book/a.json"), "{\"title\":\"y\"}").unwrap();
+        backup_storages(&home);
+        assert_eq!(snapshots(&backups).len(), 2, "内容变更后应新增一份");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn backup_survives_missing_storages() {
+        // 全新安装第一次启动时 storages 还不存在，不能因此崩或留下空指纹。
+        let home = tmp_root("empty");
+        backup_storages(&home);
+        assert!(snapshots(&home.join("backups")).is_empty());
+        assert!(!home.join("backups/.last-fingerprint").exists());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn prune_drops_snapshots_past_retention() {
+        let root = tmp_root("prune");
+        let backups = root.join("backups");
+        std::fs::create_dir_all(backups.join("storages-20200101-000000")).unwrap();
+        std::fs::create_dir_all(backups.join("storages-20200102-000000")).unwrap();
+
+        // now = 2020-01-05，保留 7 天 → 截止 2019-12-29，两份都还没到期。
+        prune_storages_backups(&backups, 1_578_182_400);
+        assert_eq!(snapshots(&backups).len(), 2, "未到期不该删");
+
+        // now = 2020-02-01 → 截止 2020-01-25，两份都过期。
+        prune_storages_backups(&backups, 1_580_515_200);
+        assert!(snapshots(&backups).is_empty(), "过期快照应清掉");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }
