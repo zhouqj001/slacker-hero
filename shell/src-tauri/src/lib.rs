@@ -238,6 +238,11 @@ fn sync_dsh_hotfix(
     profile_dir: &std::path::Path,
 ) -> Result<(), String> {
     // Only these carry local hotfixes; the rest of the tree is byte-identical.
+    // The patched content lives in `shell/dsh-hotfix/` (tracked by git) — see the
+    // README there. It used to live only inside the gitignored
+    // `vendor/dsh-runtime/node_modules`, so a fresh clone silently booted without
+    // any of them.
+    //
     // dsh-system-prompt: rc.2 lets per-agent prompt registrations land in the
     // shared global layer, so the second same-name insert (e.g.
     // "context:file-reference" from the next created agent) throws and fails
@@ -251,26 +256,61 @@ fn sync_dsh_hotfix(
     // session creation (UI or plugin) died with `already registered`. The hotfix
     // shares the tag (Symbol.for) and both maps (globalThis), so either copy reads
     // the same scope identity.
-    const PATCHED: [&str; 5] = ["dsh-app-boot", "dsh-config-editor", "dsh-settings", "dsh-system-prompt", "dsh-scope"];
-    let src_root = repo_root.join("vendor/dsh-runtime/node_modules/@deepseek-ai");
-    let dst_root = profile_dir.join("node_modules/@deepseek-ai");
-    if !dst_root.is_dir() {
+    // dsh-app-boot: same two-copies problem on its bootstrap Include registry,
+    // which made settings writes fail with "profile reload requires the root
+    // Include entry".
+    const PATCHED: [&str; 3] = ["dsh-app-boot", "dsh-system-prompt", "dsh-scope"];
+
+    let profile_root = profile_dir.join("node_modules/@deepseek-ai");
+    if !profile_root.is_dir() {
         return Ok(());
     }
+    let vendor_root = repo_root.join("vendor/dsh-runtime/node_modules/@deepseek-ai");
+    // 仓库里那份是唯一事实源。打包后的应用没有 shell/ 目录，此时回落到已经
+    // 打进 runtime 的那份（pack-runtime 在打包前用同一个脚本盖好了）。
+    let repo_hotfix = repo_root.join("shell/dsh-hotfix");
+    let src_root = if repo_hotfix.is_dir() { repo_hotfix } else { vendor_root.clone() };
+    let from_repo = src_root != vendor_root;
+
+    let mut written = 0usize;
+    let mut missing: Vec<&str> = Vec::new();
     for pkg in PATCHED {
         let rel = format!("{pkg}/lib/index.js");
         let src = src_root.join(&rel);
-        let dst = dst_root.join(&rel);
-        if !src.is_file() || !dst.is_file() {
+        if !src.is_file() {
+            missing.push(pkg);
             continue;
         }
-        // Skip the write when already identical: touching the file would make
-        // dsh's HMR watcher reload the whole profile for nothing.
-        if std::fs::read(&src).ok() == std::fs::read(&dst).ok() {
-            continue;
+        // dev 下 vendor 也是 dsh 的加载路径：来源是仓库时把 vendor 一并盖掉，
+        // 否则两份副本跑不同代码，dsh-scope 的共享身份会重新分裂。
+        let mut dsts = vec![profile_root.join(&rel)];
+        if from_repo {
+            dsts.push(vendor_root.join(&rel));
         }
-        std::fs::copy(&src, &dst).map_err(|e| format!("copy {rel}: {e}"))?;
-        println!("[slacker] synced dsh hotfix: {pkg}");
+        for dst in dsts {
+            if !dst.is_file() {
+                continue;
+            }
+            // Skip the write when already identical: touching the file would make
+            // dsh's HMR watcher reload the whole profile for nothing.
+            if std::fs::read(&src).ok() == std::fs::read(&dst).ok() {
+                continue;
+            }
+            std::fs::copy(&src, &dst)
+                .map_err(|e| format!("copy {rel} -> {}: {e}", dst.display()))?;
+            written += 1;
+        }
+    }
+    // 静默跳过正是「换台机器补丁全丢却没人发现」的成因，这里必须出声。
+    if !missing.is_empty() {
+        eprintln!(
+            "[slacker] dsh hotfix 缺失 {}/{}: {missing:?}（应在 shell/dsh-hotfix/ 下，见该目录 README）",
+            missing.len(),
+            PATCHED.len()
+        );
+    }
+    if written > 0 {
+        println!("[slacker] dsh hotfix: 写入 {written} 个文件");
     }
     Ok(())
 }
@@ -453,9 +493,12 @@ fn merge_user_plugins(old_profile: &std::path::Path, new_profile: &std::path::Pa
 
     let mut added = false;
     {
-        let new_deps = new["dependencies"]
-            .as_object_mut()
-            .expect("template package.json has dependencies");
+        // 模板结构异常时降级为「不合并」而不是 panic：这条路径只是尽量保住
+        // 用户自己装的插件，丢掉它不该连带把整个升级（以及启动）一起拖死。
+        let Some(new_deps) = new["dependencies"].as_object_mut() else {
+            eprintln!("[slacker] 模板 package.json 缺少 dependencies，跳过插件合并");
+            return Ok(false);
+        };
         if let Some(old_deps) = old["dependencies"].as_object() {
             for (k, v) in old_deps {
                 if !new_deps.contains_key(k) {
@@ -467,14 +510,19 @@ fn merge_user_plugins(old_profile: &std::path::Path, new_profile: &std::path::Pa
     }
     // Bundle list: template order wins; append user-added bundles only.
     if let Some(old_bundles) = old["dsh"]["profile"]["bundles"].as_array() {
-        let new_bundles = new["dsh"]["profile"]["bundles"]
-            .as_array_mut()
-            .expect("template package.json has dsh.profile.bundles");
-        for b in old_bundles {
-            if !new_bundles.contains(b) {
-                new_bundles.push(b.clone());
-                added = true;
+        match new["dsh"]["profile"]["bundles"].as_array_mut() {
+            Some(new_bundles) => {
+                for b in old_bundles {
+                    if !new_bundles.contains(b) {
+                        new_bundles.push(b.clone());
+                        added = true;
+                    }
+                }
             }
+            // dependencies 那段可能已经合并成功，照样写盘；只是 bundle 清单保不住。
+            None => eprintln!(
+                "[slacker] 模板 package.json 缺少 dsh.profile.bundles，跳过 bundle 合并（已装的插件需手动重装）"
+            ),
         }
     }
     if !added {
@@ -2119,11 +2167,78 @@ struct HttpReply {
 }
 
 /** Shared client: bounded redirects, sane timeout, gzip on. */
+/** 私网 / 本机主机判定。
+ *
+ * `slacker_http_fetch` 是给书源引擎用的通用代理：书源是**用户导入的第三方
+ * JSON**，里面写什么 URL 就请求什么。于是可达范围里躺着两类不该碰的东西——
+ * 本机 dsh 内部服务（127.0.0.1:<port>，带会话 token 即全权限）和云元数据端点
+ * （169.254.169.254，可换出实例凭证），而返回内容还会被书源规则提取展示出来。
+ *
+ * 这里只判定**字面 IP 与 localhost**；域名解析后落到内网的场景（DNS rebinding）
+ * 不在这一层处理——它需要接管 DNS 解析，代价远高于收益。
+ */
+fn is_private_host(host: &str) -> bool {
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    // IPv6：回环、未指定、链路本地（fe80::/10）、唯一本地（fc00::/7）
+    if h.contains(':') {
+        return h == "::1" || h == "::" || h.starts_with("fe80:") || h.starts_with("fc") || h.starts_with("fd");
+    }
+    match h.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => {
+            let o = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || o[0] == 0                              // 0.0.0.0/8
+                || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT 100.64.0.0/10
+        }
+        // 域名：公网域名一律放行，私网判定交给上面的字面量分支
+        Err(_) => false,
+    }
+}
+
+/** 出站 URL 校验：只放行 http/https，且目标不是本机/内网。 */
+fn check_outbound_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("bad url {url}: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("只允许 http/https 请求，收到 {other}: {url}")),
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("url 缺少主机名: {url}"))?;
+    if is_private_host(host) {
+        return Err(format!(
+            "拒绝访问本机/内网地址 {host}：书源代理只允许公网站点（{url}）"
+        ));
+    }
+    Ok(())
+}
+
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(5))
+            // 重定向是 reqwest 自动跟随的，所以每一跳都要重新校验：公网站点
+            // 用 302 跳到 127.0.0.1 是最省事的绕过方式。
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("too many redirects");
+                }
+                match attempt.url().host_str() {
+                    Some(h) if !is_private_host(h) => attempt.follow(),
+                    _ => attempt.stop(),
+                }
+            }))
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .expect("build slacker http client")
@@ -2167,6 +2282,8 @@ async fn slacker_http_fetch(
     headers: Vec<(String, String)>,
     body: Option<String>,
 ) -> Result<HttpReply, String> {
+    // 书源规则决定 URL，所以出站前必须校验（见 check_outbound_url）
+    check_outbound_url(&url)?;
     let client = http_client();
     let req = match method.to_ascii_uppercase().as_str() {
         "POST" => client.post(&url),
@@ -2856,8 +2973,59 @@ fn slacker_theme_get(state: State<'_, ShellState>) -> Option<serde_json::Value> 
     state.theme_vars.lock().unwrap().clone()
 }
 
+/**
+ * 清掉历史遗留的 dsh-auth cookie（Linux/WebKitGTK）。
+ *
+ * dsh 每次启动都用随机端口，但它种的 cookie 是域级 `127.0.0.1` + `Path=/`，
+ * 而 WebKitGTK 的 cookie jar 按「主机」存、不区分端口 —— 于是每启动一次
+ * 就多一条 dsh-auth（约 230 字节）。跑几十次后，发往本机任何 HTTP 服务的
+ * 请求头都会超过 16KB 上限：dev server 直接回 431，启动页与 dsh 页面全都
+ * 加载不出来，窗口只剩 tauri.conf 的背景色 #18181b（这就是"打不开/黑窗"）。
+ * 启动时（WebKit 初始化之前）把这些认证 cookie 清掉即可收敛；导航 dsh 的
+ * token URL 时它自己会重新种一条，不影响登录态。
+ *
+ * 只动 dsh-auth 行，其它 cookie 原样保留。
+ */
+#[cfg(target_os = "linux")]
+fn prune_stale_dsh_cookies() {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        });
+    // 目录名与 identifier (= com.slacker.hero) 一致，WebKitGTK 的数据目录在这。
+    let Some(path) = base.map(|b| b.join("com.slacker.hero").join("cookies")) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let kept: Vec<&str> = text.lines().filter(|l| !l.contains("dsh-auth")).collect();
+    if kept.len() == text.lines().count() {
+        return;
+    }
+    let body = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    if let Err(e) = std::fs::write(&path, body) {
+        eprintln!("[slacker] prune stale dsh cookies failed: {e}");
+    }
+}
+
 /** Run the shell: state, commands, and child cleanup on exit. */
 pub fn run() {
+    // Linux/WebKitGTK 兜底：本机是 llvmpipe 软件渲染，关掉加速合成可减少
+    // GL 相关的偶发白屏/闪烁（并非"黑窗"根因，根因见 prune_stale_dsh_cookies）。
+    // 用户已显式设置该变量时尊重用户值。
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    }
+    #[cfg(target_os = "linux")]
+    prune_stale_dsh_cookies();
     // 全局快捷键：
     //   Ctrl+Shift+H —— 老板键，广播进隐身态（dsh 主应用共用同一组合同可并存）。
     //   Ctrl+Alt+←/→  —— 悬浮小窗专用翻页（穿透时窗口收不到键盘，需全局转发）。
@@ -3050,5 +3218,51 @@ mod zse96_tests {
         assert_eq!(zhihu_d_c0("a=1; d_c0=AbC.123|456|xyz=; z_c0=zz"), "AbC.123|456|xyz=");
         assert_eq!(zhihu_d_c0("d_c0=lead"), "lead");
         assert_eq!(zhihu_d_c0("no_cookie_here"), "");
+    }
+}
+
+#[cfg(test)]
+mod outbound_guard_tests {
+    use super::*;
+
+    /** 书源代理的出站闸门：这些地址一旦放行，等于把本机服务交给用户随手
+     * 导入的 JSON 规则。每一条都对应一种真实写法（省略号、十六进制、
+     * 端点元数据、CGNAT 等）。 */
+    #[test]
+    fn rejects_local_and_private_targets() {
+        for url in [
+            "http://127.0.0.1:39115/api/media/content",
+            "http://127.1.2.3/",
+            "http://localhost:8080/",
+            "http://foo.localhost/",
+            "http://[::1]:1430/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://172.31.255.254/",
+            "http://0.0.0.0/",
+            "http://100.64.1.1/",
+            "file:///etc/passwd",
+            "ftp://example.com/x",
+        ] {
+            assert!(check_outbound_url(url).is_err(), "应拒绝：{url}");
+        }
+    }
+
+    /** 但书源全是公网站点，不能误伤——172.32/172.217 虽然长得像私网却不在
+     * 172.16.0.0/12 里，必须放行。 */
+    #[test]
+    fn allows_public_targets() {
+        for url in [
+            "https://www.6lk.la/search?q=1",
+            "http://anduril.xmkanshu.com/",
+            "https://api.siliconflow.cn/v1/models",
+            "https://dashscope.aliyuncs.com/api/v1/",
+            "https://172.217.160.78/",
+            "https://172.32.0.1/",
+        ] {
+            assert!(check_outbound_url(url).is_ok(), "应放行：{url}");
+        }
     }
 }
