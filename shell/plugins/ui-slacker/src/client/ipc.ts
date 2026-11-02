@@ -310,6 +310,14 @@ export async function zhihuImage(url: string, cookie: string): Promise<string> {
   return invoke<string>('slacker_zhihu_image', { url, cookie })
 }
 
+/** Open a managed Chrome window for Zhihu sign-in and return the full
+ * cookie string once `z_c0` shows up (up to 3 min; rejects on timeout). */
+export async function zhihuLoginCookie(): Promise<string> {
+  const invoke = shellInvoke()
+  if (invoke === undefined) throw new Error('zhihu login needs the shell')
+  return invoke('slacker_zhihu_login') as Promise<string>
+}
+
 /** Whether an IPC error message is the shell's auth-failure marker. */
 export function isZhihuAuthError(err: unknown): boolean {
   return typeof err === 'string'

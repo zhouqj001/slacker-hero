@@ -22,6 +22,8 @@ export type SlackerKey =
   | 'zhihu.cookieHint'
   | 'zhihu.cookieBad'
   | 'zhihu.cookieInvalid'
+  | 'zhihu.browserLogin'
+  | 'zhihu.loginWait'
   | 'zhihu.loading'
   | 'zhihu.loadMore'
   | 'zhihu.empty'
@@ -127,6 +129,8 @@ export const zh = {
   'zhihu.cookieHint': '浏览器登录知乎 → F12 → Network → 任选请求 → 复制 Request Headers 里的 Cookie 整串',
   'zhihu.cookieBad': 'Cookie 已失效，点右上角「Cookie」更新',
   'zhihu.cookieInvalid': '校验未通过：请完整复制 Cookie（需含 z_c0 与 d_c0）',
+  'zhihu.browserLogin': '浏览器扫码自动获取',
+  'zhihu.loginWait': '已打开浏览器，请在窗口里扫码登录（最多等 3 分钟）…',
   'zhihu.loading': '加载中…',
   'zhihu.loadMore': '继续刷',
   'zhihu.empty': '没有新内容了，稍后再来',
@@ -233,6 +237,8 @@ export const en = {
   'zhihu.cookieHint': 'Sign in on zhihu.com › F12 › Network › any request › copy the Cookie header',
   'zhihu.cookieBad': 'Cookie expired — update it via “Cookie” above',
   'zhihu.cookieInvalid': 'Validation failed: copy the full cookie string (needs z_c0 & d_c0)',
+  'zhihu.browserLogin': 'Sign in via browser',
+  'zhihu.loginWait': 'Browser opened — scan the QR code there (waiting up to 3 min)…',
   'zhihu.loading': 'Loading…',
   'zhihu.loadMore': 'More',
   'zhihu.empty': 'Nothing new for now',

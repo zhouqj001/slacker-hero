@@ -2659,6 +2659,156 @@ async fn slacker_zhihu_image(url: String, cookie: String) -> Result<String, Stri
     Ok(format!("data:{ctype};base64,{b64}"))
 }
 
+/** 托管浏览器登录脚本（node 跑，复用 profile 里的 playwright-core）。
+ *
+ * 茶水间自己没有浏览器能力，而手动从 F12 复制 Cookie 对普通用户太难：
+ * 这里拉起一个带独立 user-data 目录的 Chrome，用户扫码登录后把 cookie 读出来。
+ * 只用 `z_c0` 判登录态（它是知乎的会话 cookie，未登录不会有）。
+ * 结果以单行 JSON 输出：`{"ok":true,"cookie":"..."}` / `{"ok":false,"error":"..."}`。
+ */
+const ZHIHU_LOGIN_SCRIPT: &str = r#"
+const pwDir = process.argv[2];
+const userDataDir = process.argv[3];
+const out = (obj) => { console.log(JSON.stringify(obj)); process.exit(0); };
+(async () => {
+  const pw = require(pwDir);
+  let ctx = null;
+  for (const channel of ['chrome', 'msedge', 'chromium']) {
+    try {
+      ctx = await pw.chromium.launchPersistentContext(userDataDir, {
+        channel,
+        headless: false,
+        viewport: { width: 1180, height: 820 },
+        args: ['--disable-blink-features=AutomationControlled'],
+      });
+      break;
+    } catch (err) {
+      if (channel === 'chromium') return out({ ok: false, error: 'launch: ' + (err && err.message || err) });
+    }
+  }
+  const page = ctx.pages()[0] || await ctx.newPage();
+  let closed = false;
+  page.on('close', () => { closed = true; });
+  await page.goto('https://www.zhihu.com/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+  const deadline = Date.now() + 180000;
+  let cookie = '';
+  while (Date.now() < deadline && !closed) {
+    const all = await ctx.cookies('https://www.zhihu.com').catch(() => []);
+    if (all.some((c) => c.name === 'z_c0' && c.value)) {
+      cookie = all.map((c) => c.name + '=' + c.value).join('; ');
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  await ctx.close().catch(() => {});
+  return cookie ? out({ ok: true, cookie }) : out({ ok: false, error: closed ? 'closed' : 'timeout' });
+})().catch((err) => out({ ok: false, error: String(err && err.message || err) }));
+"#;
+
+/** 定位登录脚本要用的 node 与 playwright-core。
+ *  打包版走安装目录的 node + 已物化 profile 的 node_modules；
+ *  `tauri dev` 走系统 node + 仓库里的 dev profile / 打包资源副本。 */
+fn zhihu_browser_env(app: &tauri::AppHandle) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    if let Some(Ok(rt)) = packaged_runtime(app) {
+        let pw = rt
+            .home
+            .join("profiles")
+            .join("slacker")
+            .join("node_modules")
+            .join("playwright-core");
+        if pw.is_dir() {
+            return Ok((rt.node, pw));
+        }
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let repo_root = cwd
+        .ancestors()
+        .nth(2)
+        .ok_or("cannot resolve repo root")?
+        .to_path_buf();
+    for pw in [
+        repo_root.join(".dsh-dev/shell-home/profiles/slacker/node_modules/playwright-core"),
+        repo_root.join("shell/src-tauri/resources/runtime/profiles/slacker/node_modules/playwright-core"),
+    ] {
+        if pw.is_dir() {
+            return Ok((std::path::PathBuf::from("node"), pw));
+        }
+    }
+    Err("找不到 playwright-core（先跑 npm run setup / pnpm install）".into())
+}
+
+/** 跑登录脚本并解析它唯一的一行 JSON 结果。 */
+fn run_zhihu_login(app: &tauri::AppHandle) -> Result<String, String> {
+    let (node, pw_dir) = zhihu_browser_env(app)?;
+    let data_dir = slacker_data_dir(app)?;
+    let profile = data_dir.join("zhihu-browser");
+    std::fs::create_dir_all(&profile).map_err(|e| format!("create zhihu browser profile: {e}"))?;
+    let script = data_dir.join("zhihu-login.cjs");
+    std::fs::write(&script, ZHIHU_LOGIN_SCRIPT).map_err(|e| format!("write zhihu login script: {e}"))?;
+
+    let mut child = std::process::Command::new(&node)
+        .arg(&script)
+        .arg(&pw_dir)
+        .arg(&profile)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("launch node: {e}"))?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    return Err("浏览器登录超时（3 分钟），请重试".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            Err(e) => return Err(format!("wait zhihu login: {e}")),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("read zhihu login output: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .ok_or_else(|| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let head: String = stderr.chars().take(400).collect();
+            format!("登录脚本没有输出结果：{head}")
+        })?;
+    let v: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("parse zhihu login result: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("unknown");
+        return Err(if err == "timeout" {
+            "等待登录超时：请在浏览器窗口里完成扫码后重试".into()
+        } else if err == "closed" {
+            "浏览器已关闭，未完成登录".into()
+        } else {
+            format!("浏览器登录失败：{err}")
+        });
+    }
+    v.get("cookie")
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "登录脚本没返回 cookie".into())
+}
+
+/** 拉起托管浏览器登录知乎，返回可用的整串 Cookie（茶水间「浏览器扫码获取」用）。
+ *  放到阻塞线程里跑：登录要等人扫码，不能卡住 Tauri 主线程。 */
+#[tauri::command]
+async fn slacker_zhihu_login(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || run_zhihu_login(&app))
+        .await
+        .map_err(|e| format!("zhihu login task failed: {e}"))?
+}
+
 /** encodeURIComponent for a single query value (ASCII-safe superset). */
 fn urlencode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -3151,6 +3301,7 @@ pub fn run() {
             slacker_zhihu_report_read,
             slacker_zhihu_me,
             slacker_zhihu_image,
+            slacker_zhihu_login,
             slacker_http_fetch,
             slacker_tea_window,
             slacker_novel_window,

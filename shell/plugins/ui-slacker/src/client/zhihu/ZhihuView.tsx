@@ -14,8 +14,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import {
-  isZhihuAuthError, kvGet, kvSet, zhihuComments, zhihuContent, zhihuFeed, zhihuImage, zhihuMe,
-  zhihuReportRead,
+  isZhihuAuthError, kvGet, kvSet, zhihuComments, zhihuContent, zhihuFeed, zhihuImage,
+  zhihuLoginCookie, zhihuMe, zhihuReportRead,
 } from '../ipc.ts'
 import type { SlackerKey } from '../locales.ts'
 import css from './ZhihuView.module.css'
@@ -292,6 +292,8 @@ export function ZhihuView(props: ZhihuViewProps): JSX.Element {
   const [editorText, setEditorText] = useState('')
   const [editorErr, setEditorErr] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [loginBusy, setLoginBusy] = useState(false)
+  const [loginHint, setLoginHint] = useState<string | null>(null)
   const [cards, setCards] = useState<ZhihuCard[]>([])
   const [loading, setLoading] = useState(false)
   const [endReached, setEndReached] = useState(false)
@@ -427,14 +429,8 @@ export function ZhihuView(props: ZhihuViewProps): JSX.Element {
     return () => { window.clearTimeout(id) }
   }, [detail])
 
-  /** 保存 Cookie：先 /v4/me 校验再落 kv。 */
-  async function saveCookie(): Promise<void> {
-    const text = editorText.trim()
-    if (text === '' || saving) return
-    if (!cookieLooksValid(text)) {
-      setEditorErr(t('zhihu.cookieInvalid'))
-      return
-    }
+  /** 落库 + 校验 + 拉流（手动粘贴与浏览器登录共用）。 */
+  async function applyCookie(text: string): Promise<void> {
     setSaving(true)
     setEditorErr(null)
     try {
@@ -445,11 +441,41 @@ export function ZhihuView(props: ZhihuViewProps): JSX.Element {
       reportFailsRef.current = 0
       setEditorOpen(false)
       setPhase('ready')
+      setLoginHint(null)
       void load(true)
     } catch (err) {
       setEditorErr(isZhihuAuthError(err) ? t('zhihu.cookieInvalid') : t('zhihu.error'))
     } finally {
       setSaving(false)
+    }
+  }
+
+  /** 保存 Cookie：先 /v4/me 校验再落 kv。 */
+  async function saveCookie(): Promise<void> {
+    const text = editorText.trim()
+    if (text === '' || saving) return
+    if (!cookieLooksValid(text)) {
+      setEditorErr(t('zhihu.cookieInvalid'))
+      return
+    }
+    await applyCookie(text)
+  }
+
+  /** 拉起托管浏览器扫码登录，成功后自动落库（省去 F12 复制）。 */
+  async function browserLogin(): Promise<void> {
+    if (saving || loginBusy) return
+    setLoginBusy(true)
+    setEditorErr(null)
+    setLoginHint(t('zhihu.loginWait'))
+    try {
+      const text = (await zhihuLoginCookie()).trim()
+      setEditorText(text)
+      await applyCookie(text)
+    } catch (err) {
+      setEditorErr(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoginBusy(false)
+      setLoginHint(null)
     }
   }
 
@@ -589,10 +615,14 @@ export function ZhihuView(props: ZhihuViewProps): JSX.Element {
         onChange={e => { setEditorText(e.target.value) }}
       />
       <p className={css.editorHow}>{t('zhihu.cookieHint')}</p>
+      {loginHint !== null && <p className={css.editorHow}>{loginHint}</p>}
       {editorErr !== null && <p className={css.editorErr}>{editorErr}</p>}
       <div className={css.editorRow}>
-        <button type="button" className={css.saveBtn} disabled={saving} onClick={() => { void saveCookie() }}>
+        <button type="button" className={css.saveBtn} disabled={saving || loginBusy} onClick={() => { void saveCookie() }}>
           {t('zhihu.cookieSave')}
+        </button>
+        <button type="button" className={css.browserBtn} disabled={saving || loginBusy} onClick={() => { void browserLogin() }}>
+          {t('zhihu.browserLogin')}
         </button>
         {phase === 'ready' && (
           <button type="button" className={css.pill} onClick={() => { setEditorOpen(false); setEditorErr(null) }}>
