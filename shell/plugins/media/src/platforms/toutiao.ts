@@ -20,8 +20,9 @@
  * 标题 `<a href>` 指向 `https://www.toutiao.com/item/<gid>/`）：标题命中且不是草稿态
  * 才算数，且会用卡片上的时间过滤掉同名历史文章——宁可转人工，也不谎报「已发布」。
  */
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import * as nodePath from 'node:path'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { Locator, Page } from 'playwright-core'
 import { browserPool, restoreUserTab } from './browser.ts'
 import { mdToHtml } from './markdown.ts'
@@ -124,12 +125,12 @@ const COVER_FILE_SELS = [
   'input[type=file][accept*="image"]',
 ]
 /**
- * 点「确定」按钮：从后往前找（弹层主按钮在弹层尾部）。
- * **只允许点这一处**——括号里不得出现「发布」字样，避免误伤「预览并发布」。
+ * 弹层主按钮的文案候选。头条改过版：`确定` 之外还可能是 `完成` / `下一步`。
+ * **绝不含任何带「发布」的文案** —— 那是另一件事，误点就真发出去了（本文件的安全红线）。
  */
-const COVER_CONFIRM_SEL = 'button:has-text("确定"), [role="button"]:has-text("确定")'
-/** 上传后等平台处理（实测十几秒才显示「已上传 1 张图片…」）。 */
-const COVER_UPLOAD_SETTLE_MS = 15_000
+const COVER_CONFIRM_TEXTS = ['确定', '完成', '下一步', '保存']
+/** 上传后等平台收图的上限（轮询，出现新图就提前进下一步，不死等）。 */
+const COVER_UPLOAD_WAIT_MS = 30_000
 
 /**
  * 把本机封面图**直接上传进编辑器的「展示封面」控件**（用户指定：控件在页面里，程序就能传）。
@@ -137,25 +138,37 @@ const COVER_UPLOAD_SETTLE_MS = 15_000
  * 实测链路（2026-10-19 在真实账号上探过）：
  *   点 `.article-cover-add` → 封面弹层（tabs 上传图片/免费正版图片/热点图库/我的素材）
  *   → 对隐藏 `input[type=file]` `setInputFiles`（POST `/spice/image` 200）
- *   → 等十几秒 → 点弹层底部「确定」→ `.article-cover-images-wrap` 出现图片、文案变「编辑 替换」。
+ *   → 等平台收图 → 点弹层底部「确定」→ `.article-cover-images-wrap` 出现图片、文案变「编辑 替换」。
+ *
+ * 2026-11-02 修正（用户反馈「选择封面图那里会不停的切换」）：
+ *   - 旧实现传完图**死等 15 秒**再点「确定」，且只认「确定」两个字；头条改版后弹层里没有这个
+ *     文案的可见按钮 → 每轮都报「没出现确定按钮」，而弹层一直开在用户面前，平台自己在里面
+ *     轮播图片预览，看着就是「界面不停切换」。现在：轮询等新图出现（有就提前进下一步），
+ *     主按钮按 `确定/完成/下一步/保存` 逐个试（严格排除含「发布」的），**无论成败都关掉弹层**。
+ *   - 上传后先**选中刚传上去的那张**（不选中时主按钮通常是 disabled，点了也没反应）。
+ *   - 失败时把弹层真实结构（HTML + 截图）落到 `<DSH_HOME>/media/cover-diag/`——
+ *     选择器只能按真实 DOM 修，猜一次错一次。
  *
  * 失败一律**如实返回原因**（不静默、不拿别的图凑），由调用方写进发布说明交用户处理。
- * 本函数不碰任何含「发布」的按钮，`确定` 是弹层自己那一个。
+ * 本函数不碰任何含「发布」的按钮。
  */
 async function setCover(page: Page, filePath: string): Promise<{ ok: boolean; reason: string }> {
   // 每一步都打日志：这条链路只在真实发布时跑，出问题必须能从 dsh stdout 日志里定位到卡在哪一步
-  const fail = (reason: string): { ok: false; reason: string } => {
+  const fail = async (reason: string): Promise<{ ok: false; reason: string }> => {
     console.warn(`[media/toutiao] 封面上传失败：${reason}`)
+    await dumpCoverDiag(page, 'cover')
+    await closeCoverDialog(page)
     return { ok: false, reason }
   }
   console.info(`[media/toutiao] 开始上传封面：${filePath}`)
-  // 1) 打开封面弹层
+  // 1) 打开封面弹层（先记下现有图片，用差集认出刚传上去的那张）
   const add = page.locator(COVER_ADD_SEL).first()
   try {
     await add.waitFor({ state: 'visible', timeout: 8_000 })
   } catch {
     return fail('编辑器没显示封面加号（当前可能是「无封面」模式），请在编辑器里手动加封面')
   }
+  const before = await coverImgSrcs(page)
   await add.click().catch(() => {})
   console.info('[media/toutiao] 已点开封面加号，等待弹层里的上传控件…')
 
@@ -173,21 +186,24 @@ async function setCover(page: Page, filePath: string): Promise<{ ok: boolean; re
   await input.setInputFiles(filePath)
   console.info('[media/toutiao] 已把封面文件塞进上传控件，等平台收图…')
 
-  // 3) 等平台把图收完（不是同步的，太快点「确定」会落空）
-  await page.waitForTimeout(COVER_UPLOAD_SETTLE_MS)
-
-  // 4) 点弹层底部「确定」
-  const confirmBtn = page.locator(COVER_CONFIRM_SEL).last()
-  try {
-    await confirmBtn.waitFor({ state: 'visible', timeout: 8_000 })
-    await confirmBtn.click()
-    console.info('[media/toutiao] 已点弹层的「确定」，复核封面是否生效…')
-  } catch {
-    return fail('封面弹层没出现「确定」按钮，请在编辑器里手动确认封面')
+  // 3) 等新图出现（平台收图完成的可观测信号）；超时也继续试，弹层有可能用背景图展示
+  const fresh = await waitFreshCoverImg(page, before, COVER_UPLOAD_WAIT_MS)
+  if (fresh === null) {
+    console.warn('[media/toutiao] 30 秒内没看到新图出现，仍尝试确认（封面区可能用背景图渲染）')
+  } else {
+    // 4) 选中刚上传的那张：多数封面弹层要求「先选中，确定才可点」
+    const picked = await selectCoverImg(page, fresh)
+    console.info(`[media/toutiao] 已选中新上传的封面图：${picked ? '是' : '没点到'}`)
   }
 
-  // 5) 复核：封面区出现图片，或文案变成「编辑 替换 预览」
-  const deadline = Date.now() + 10_000
+  // 5) 点弹层主按钮（等 enabled，并按文案逐个试）
+  const clicked = await clickCoverConfirm(page)
+  if (!clicked) {
+    return fail(`封面弹层里没有可点的确认按钮（试过 ${COVER_CONFIRM_TEXTS.join(' / ')}，可能改版了）`)
+  }
+
+  // 6) 复核：封面区出现图片，或文案变成「编辑 替换 预览」
+  const deadline = Date.now() + 15_000
   while (Date.now() < deadline) {
     const ok = await page.evaluate(() => {
       const wrap = document.querySelector('.article-cover-images-wrap')
@@ -197,11 +213,131 @@ async function setCover(page: Page, filePath: string): Promise<{ ok: boolean; re
     }).catch(() => false)
     if (ok) {
       console.info('[media/toutiao] 封面已上传并生效')
+      await closeCoverDialog(page)
       return { ok: true, reason: '封面已上传并生效' }
     }
     await page.waitForTimeout(1000)
   }
   return fail('封面已上传但没看到生效（可能是三图模式需人工选图），请在编辑器里确认')
+}
+
+/** 页面上所有「可见且够大」的图片地址：用于上传前后取差集，认准刚传上去的那张。 */
+async function coverImgSrcs(page: Page): Promise<string[]> {
+  return page.evaluate(() => [...document.querySelectorAll('img')]
+    .filter(i => {
+      const r = i.getBoundingClientRect()
+      return r.width > 60 && r.height > 60
+    })
+    .map(i => i.src)
+    .filter(s => /^https?:\/\//.test(s))).catch(() => [])
+}
+
+/** 等一张上传前不存在的图出现（= 平台收图完成），最多等 timeoutMs。 */
+async function waitFreshCoverImg(page: Page, before: string[], timeoutMs: number): Promise<string | null> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const now = await coverImgSrcs(page)
+    const fresh = now.find(s => !before.includes(s))
+    if (fresh !== undefined) return fresh
+    await page.waitForTimeout(1000)
+  }
+  return null
+}
+
+/** 点一下刚上传的那张图（选中态），让弹层的确认按钮从 disabled 变成可点。 */
+async function selectCoverImg(page: Page, src: string): Promise<boolean> {
+  return page.evaluate((s) => {
+    const img = [...document.querySelectorAll('img')].find(i => i.src === s) as HTMLElement | undefined
+    if (!img) return false
+    img.scrollIntoView({ block: 'center' })
+    img.click()
+    return true
+  }, src).catch(() => false)
+}
+
+/**
+ * 点弹层的主按钮：按 `确定 / 完成 / 下一步 / 保存` 逐个子串找可见且未 disabled 的候选，
+ * 但点之前要求 innerText **严格等于**该文案（带图标的按钮也算，只是不接受「确定并发布」这类）。
+ * 文案含「发布」的一律跳过 —— 那是发布按钮，误点就真发出去了。
+ */
+async function clickCoverConfirm(page: Page): Promise<boolean> {
+  for (const want of COVER_CONFIRM_TEXTS) {
+    const cand = page.locator('button, [role="button"]').filter({ hasText: want })
+    const n = await cand.count().catch(() => 0)
+    for (let i = n - 1; i >= 0; i--) {
+      const el = cand.nth(i)
+      const info = await el.evaluate((node) => {
+        const h = node as HTMLElement
+        const r = h.getBoundingClientRect()
+        return {
+          text: (h.innerText || '').trim(),
+          visible: r.width > 0 && r.height > 0,
+          disabled: (h as HTMLButtonElement).disabled === true
+            || h.getAttribute('aria-disabled') === 'true'
+            || /\bdisabled\b/.test(h.className),
+        }
+      }).catch(() => null)
+      if (info === null || !info.visible || info.disabled) continue
+      if (info.text.includes('发布') || info.text !== want) continue
+      const ok = await el.click({ timeout: 3000 }).then(() => true).catch(() => false)
+      if (ok) {
+        console.info(`[media/toutiao] 已点封面弹层的「${want}」`)
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * 关掉封面弹层。
+ * 弹层开着时平台会自己在里面轮播图片预览，用户看到的就是「选择封面图这里不停切换」，
+ * 所以这条链路 **无论成败都必须收尾**，不能把弹层留在用户面前。
+ */
+async function closeCoverDialog(page: Page): Promise<void> {
+  const closed = await page.evaluate(() => {
+    const closers = [...document.querySelectorAll('[class*="modal"] [class*="close"], [class*="dialog"] [class*="close"]')]
+      .filter(el => {
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0
+      }) as HTMLElement[]
+    const el = closers[closers.length - 1]
+    if (el === undefined) return false
+    el.click()
+    return true
+  }).catch(() => false)
+  if (!closed) await page.keyboard.press('Escape').catch(() => {})
+}
+
+/** 失败时把弹层真实结构与截图落盘 —— 选择器只能按真实 DOM 修，别靠猜。 */
+async function dumpCoverDiag(page: Page, tag: string): Promise<void> {
+  try {
+    const dir = dshHomePath('media', 'cover-diag')
+    await mkdir(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const base = nodePath.join(dir, `${stamp}-${tag}`)
+    const html = await page.evaluate(() => {
+      const blocks: string[] = []
+      for (const el of document.querySelectorAll('div[class*="modal"], div[class*="dialog"], div[class*="cover"]')) {
+        const r = (el as HTMLElement).getBoundingClientRect()
+        if (r.width < 200 || r.height < 100) continue
+        blocks.push(`<!-- ${(el as HTMLElement).className} ${Math.round(r.width)}x${Math.round(r.height)} -->\n${el.outerHTML.slice(0, 20000)}`)
+        if (blocks.length >= 6) break
+      }
+      const btns = [...document.querySelectorAll('button, [role="button"]')]
+        .filter(b => {
+          const r = b.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        })
+        .map(b => `"${(b.textContent ?? '').trim().slice(0, 24)}" disabled=${(b as HTMLButtonElement).disabled === true}`)
+      return `<!-- 可见按钮 -->\n${btns.join('\n')}\n\n${blocks.join('\n\n')}`
+    }).catch(e => `dump 失败：${String(e)}`)
+    await writeFile(`${base}.html`, html, 'utf8')
+    await page.screenshot({ path: `${base}.png` }).catch(() => {})
+    console.warn(`[media/toutiao] 封面诊断已落盘：${base}.html / .png`)
+  } catch (err) {
+    console.warn(`[media/toutiao] 封面诊断落盘失败：${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 /** 正文里的图片引用：`![图注](地址)`。 */
