@@ -9,6 +9,7 @@
     "sync:hotfix": "node scripts/sync-hotfix.cjs",
     "check:hotfix": "node scripts/sync-hotfix.cjs --check",
     "snapshot:profile": "node scripts/snapshot-profile.cjs",
-    "check:profile": "node scripts/snapshot-profile.cjs --check"
+    "check:profile": "node scripts/snapshot-profile.cjs --check",
+    "check:repo": "node scripts/check-repo.cjs"
   }
 }

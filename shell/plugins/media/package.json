@@ -37,6 +37,7 @@
   },
   "scripts": {
     "bundle": "tsdown",
-    "watch": "tsdown --watch"
+    "watch": "tsdown --watch",
+    "test": "node --experimental-strip-types --test test/imagegen.test.ts"
   }
 }

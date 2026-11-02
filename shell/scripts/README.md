@@ -7,6 +7,7 @@
 | `deploy-plugin.cjs <插件>` | 打包 → 自检 → 重做 tgz → 分发进 dev profile → 同步 hotfix | 改了 `shell/plugins/*` |
 | `sync-hotfix.cjs` | 把 `shell/dsh-hotfix` 的整文件补丁盖到全部 dsh 副本 | 任何 pnpm/npm 操作之后、或怀疑补丁丢了 |
 | `snapshot-profile.cjs` | 把运行期 profile 配置快照回仓库模板 | 在设置页改了语言/主题/模型，想让别人也拿到 |
+| `check-repo.cjs` | 只读体检：tgz↔lock、hotfix 哈希、`file:` 指针、挂载一致性 | 提交前；CI 的 `repo-guards` 也跑它 |
 
 ## deploy-plugin.cjs
 
@@ -58,6 +59,22 @@ node scripts/snapshot-profile.cjs --check  # 只比对
 模板 `shell/dsh-profile/slacker/cordis.patch.yml` 是全新安装的种子配置，运行期那份在 `.dsh-dev/`（gitignored）。两者不同步的表现是：**换台机器首启即残**（英文界面、没有模型 provider、建会话失败）。
 
 脚本会剥掉任何 `apiKey: <明文>`，只留 `apiKeyEnv` 引用。条目按 id 合并，`insert` 块（挂载三个插件）始终用模板自己的那份。
+
+## check-repo.cjs
+
+```bash
+node scripts/check-repo.cjs            # 全绿退出 0，有不一致退出 1
+node scripts/check-repo.cjs --quiet    # 只输出问题
+```
+
+只读文件、不装依赖，所以能在干净 clone 上和 CI 里跑。检查四件「本机看不出来、换机器才炸」的事：
+
+1. `deps/*.tgz` 的 sha512 与 `pnpm-lock.yaml` 的 integrity 一致（见上一节）
+2. `dsh-hotfix/hotfix.json` 的 `patchedSha256` 等于对应 `lib/index.js` 的实际哈希——对不上时 `sync-hotfix` 会拒绝同步，补丁等于静默失效；反向也查：目录里有补丁但没登记同样报错
+3. profile 模板里每个 `file:` 依赖指向真实存在的 tgz，`dsh.profile.bundles` 非空
+4. `cordis.patch.yml` 挂的 `@slacker/*` 插件都在 profile dependencies 里声明过
+
+CI 的 `repo-guards` job 跑的就是它。
 
 ## 冷启动验收
 

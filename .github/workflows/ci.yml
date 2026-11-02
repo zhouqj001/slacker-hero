@@ -1,0 +1,68 @@
+name: CI
+
+# 只做干净 clone 上能跑通的检查。刻意没有「插件构建」这一步：
+# shell/plugins/* 的 devDependencies 里有 file:../../../vendor/dsh-runtime/node_modules/…
+# 这类指向本地 node_modules 的路径，而 vendor 的 node_modules 是 gitignored，
+# CI 上装不出来。等插件的类型依赖改成直连 npm 包之后再加构建门禁。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-guards:
+    name: 仓库一致性
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22' # --experimental-strip-types 需要 22.6+
+
+      # deps tgz ↔ lock integrity、hotfix 哈希、profile file: 指针、
+      # cordis.patch.yml 挂载一致性、脚本语法。全是读文件，不装任何依赖。
+      - name: 一致性自检
+        run: node shell/scripts/check-repo.cjs
+
+      # imagegen.ts 只有 type-only import，运行期零依赖，可直接跑源码。
+      - name: 生图方言纯函数测试
+        working-directory: shell/plugins/media
+        run: node --experimental-strip-types --test test/imagegen.test.ts
+
+  rust:
+    name: Rust 检查与单元测试
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # tauri 2 在 Linux 上的系统依赖；rfd 需要 gtk3（本项目关掉了 xdg-portal）。
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: shell/src-tauri
+
+      - name: cargo check（含测试目标）
+        working-directory: shell/src-tauri
+        run: cargo check --all-targets --locked
+
+      # 现有用例：zse96 加密 golden、d_c0 提取、出站闸门 20 条、storages 快照 5 条。
+      - name: cargo test
+        working-directory: shell/src-tauri
+        run: cargo test --lib --locked
