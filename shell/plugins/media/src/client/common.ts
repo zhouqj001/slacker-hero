@@ -78,6 +78,8 @@ export interface Plan {
   scheduledAt: number
   state: 'planned' | 'pending-review' | 'approved' | 'publishing' | 'published' | 'failed' | 'degraded' | 'skipped'
   reviewNote?: string
+  /** 选题标题：对话排期配上的「这条发什么」；文章生成/选择前的语义占位。 */
+  topic?: string
   createdAt: number
 }
 

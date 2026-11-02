@@ -99,6 +99,11 @@ export const AccountSchema = z.object({
   }).optional(),
   /** 内容方向（题材栏目）：注入写作 prompt，并作为该账号选题池的规划依据。 */
   pillars: z.array(z.string()).optional(),
+  /** 对话排期的 dsh 会话句柄（服务端持久化：关掉对话 / 刷新 / 换端进来都续用同一会话）。 */
+  planChat: z.object({
+    sessionId: z.string(),
+    baseline: z.number().int().nonnegative(),
+  }).optional(),
 })
 
 /** 账号下的单条作品及其表现（作品管理列表采集而来）。 */
@@ -190,6 +195,8 @@ export const PlanSchema = z.object({
   scheduledAt: z.number(),
   state: z.enum(['planned', 'pending-review', 'approved', 'publishing', 'published', 'failed', 'degraded', 'skipped']),
   reviewNote: z.string().optional(),
+  /** 选题标题：对话排期配上的「这条发什么」，文章生成/选择前的语义占位；空 = 未定。 */
+  topic: z.string().optional(),
   createdAt: z.number(),
 })
 

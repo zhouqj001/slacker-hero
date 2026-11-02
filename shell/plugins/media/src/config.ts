@@ -11,10 +11,6 @@ export const Config = z.object({
     provider: z.enum(['deepseek-official', 'deepseek-account']).default('deepseek-account'),
     model: z.string().optional(),
   }).default({ provider: 'deepseek-account' }),
-  review: z.object({
-    /** 发布前审核总闸：开 → 新计划 pending-review；关 → 直接 approved。 */
-    requireApproval: z.boolean().default(true),
-  }).default({ requireApproval: true }),
   hotspot: z.object({
     /** personaFit 推荐阈值（低于不硬拦，仅标记不建议）。 */
     personaFitThreshold: z.number().min(0).max(1).default(0.6),
@@ -27,14 +23,18 @@ export const Config = z.object({
     dailyLimitPerAccount: z.number().default(3),
     minGapMinutes: z.number().default(30),
     wechatDirectSend: z.boolean().default(false),
-    /** 定时调度：到点自动执行已审核通过的计划（默认关，避免误发）。 */
-    autoRun: z.boolean().default(false),
+    /**
+     * 全自动发布：内容填完后由程序精确点击「预览并发布」，不再留给人工。
+     * 默认关（半自动）；开启后用文字严格匹配的按钮定位，避免误点「预览」。
+     */
+    autoRelease: z.boolean().default(false),
     /** 调度轮询间隔（秒，最小 15）。 */
     tickSeconds: z.number().default(60),
   }).default({
     browserChannel: 'msedge', headless: false,
     dailyLimitPerAccount: 3, minGapMinutes: 30, wechatDirectSend: false,
-    autoRun: false, tickSeconds: 60,
+    autoRelease: false,
+    tickSeconds: 60,
   }),
   imageGen: z.object({
     /** 生图总开关：关掉后一律走 SVG 模板，不发外部请求。 */

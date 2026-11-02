@@ -112,7 +112,6 @@ function DraftCard(props: { item: Extract<FeedItem, { kind: 'draft' }>; busy: Re
   const { item, busy, actions } = props
   const a = item.article
   const generating = a.status === 'generating'
-  const pendingPlans = item.plans.filter(p => p.state === 'pending-review')
   // 卡片内展开阅读：默认预览前 160 字，展开后渲染完整 Markdown
   const [reading, setReading] = useState(false)
   const empty = !generating && a.bodyMd.trim() === ''
@@ -148,13 +147,14 @@ function DraftCard(props: { item: Extract<FeedItem, { kind: 'draft' }>; busy: Re
         </div>
       )}
       <div className={s.rowWrap}>
-        {!generating && pendingPlans.length > 0 && (
+        {!generating && (
           <button
             className={s.btnPrimary}
             disabled={busy[`approve:${a.id}`]}
-            onClick={() => actions.onApprove(a, pendingPlans)}
+            title="文章过审后：已到点的立即发布，未来排期到点自动发"
+            onClick={() => actions.onApprove(a, item.plans)}
           >
-            {busy[`approve:${a.id}`] ? '发布中…' : `通过并发布（${pendingPlans.length} 个平台）`}
+            {busy[`approve:${a.id}`] ? '通过中…' : '通过审批'}
           </button>
         )}
         {!generating && (

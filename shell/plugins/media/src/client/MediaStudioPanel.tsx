@@ -29,8 +29,12 @@ interface DoneFrame { type: 'done'; articleId: string; sessionId?: string }
 interface ErrorFrame { type: 'error'; code: string; message: string; action: string }
 /** SSE notice 帧：非致命提示（如配图回落模板图的具体原因）。 */
 interface NoticeFrame { type: 'notice'; warnings: string[] }
+/** SSE progress 帧：写作进度（当前正文字数），顺带证明链路存活。 */
+interface ProgressFrame { type: 'progress'; chars: number }
+/** SSE ping 帧：心跳保活（长静默会被中间层掐断），前端无需展示。 */
+interface PingFrame { type: 'ping'; at: number }
 
-type SseFrame = DeltaFrame | SessionFrame | DoneFrame | ErrorFrame | NoticeFrame
+type SseFrame = DeltaFrame | SessionFrame | DoneFrame | ErrorFrame | NoticeFrame | ProgressFrame | PingFrame
 
 /** 配图 SSE 帧：逐张推进，让用户看见「正在画第几张」。 */
 type IllustrateFrame =
@@ -114,6 +118,8 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
 
   // 工作文件夹（文章/发布/规划的真实落盘目录）
   const [wsRoot, setWsRoot] = useState('')
+  // 服务端建议的专用工作区路径（设置页「一键创建并使用」）
+  const [wsSug, setWsSug] = useState('')
 
   // 逐卡片动作 busy（key: write:<id> / approve:<id> / relogin:<id> / backfill:<planId> / gen:<id>）
   const [busy, setBusy] = useState<Record<string, boolean>>({})
@@ -174,7 +180,9 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      setWsRoot((await apiGet<{ root: string }>('/api/media/workspace')).root)
+      const ws = await apiGet<{ root: string; suggested?: string }>('/api/media/workspace')
+      setWsRoot(ws.root)
+      setWsSug(ws.suggested ?? '')
     } catch { /* 工作文件夹拉取失败不阻塞主面板 */ }
   }, [])
 
@@ -185,13 +193,14 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
     void loadWorkspace()
   }, [loadFeed, loadAccounts, loadPersonas, loadWorkspace])
 
-  // 25s 轮询（生成中跳过，避免干扰流式渲染）
+  // 25s 轮询：平时全量刷；生成中只刷 feed——即使 SSE 被传输层掐断（极端情况），
+  // 文章的最新状态/正文也能在 25s 内兜底到位，不会永远卡在「生成中」
   const genRef = useRef(gen)
   genRef.current = gen
   useEffect(() => {
     const timer = setInterval(() => {
+      void loadFeed()
       if (!genRef.current) {
-        void loadFeed()
         void loadAccounts()
         void loadPersonas()
       }
@@ -206,6 +215,14 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
     setBusyKey(`gen:${articleId}`, true)
     const ctrl = new AbortController()
     abortRef.current = ctrl
+    // 硬超时兜底：任何环节挂死（心跳也失效的极端情况）最多等 20 分钟（正常 10 分钟内完成），
+    // 超时中断读取、走 finally 刷新，避免 aiWriteSlot 的 await 永久挂起
+    const hardTimer = window.setTimeout(() => {
+      setGen(g => (g && g.articleId === articleId && !g.err
+        ? { ...g, err: '生成超时：长时间未收到结果，已中断。内容可能已写入内容库，请到内容库刷新查看。' }
+        : g))
+      try { ctrl.abort() } catch { /* already aborted */ }
+    }, 20 * 60_000)
     try {
       const res = await fetch('/api/media/article/generate', {
         method: 'POST',
@@ -235,11 +252,15 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
               setGen(g => (g && g.articleId === articleId ? { ...g, sessionId: frame.sessionId } : g))
             } else if (frame.type === 'delta') {
               setGen(g => (g && g.articleId === articleId ? { ...g, text: g.text + frame.text } : g))
+            } else if (frame.type === 'progress') {
+              // 写作进度：字数推进直接顶替卡片正文提示（非流式回写，正文在结束时一次性落库）
+              setGen(g => (g && g.articleId === articleId ? { ...g, text: `已写 ${frame.chars} 字，正在继续…` } : g))
             } else if (frame.type === 'error') {
               setGen(g => (g && g.articleId === articleId ? { ...g, err: `[${frame.code}] ${frame.message} · ${frame.action}` } : g))
             } else if (frame.type === 'notice') {
               setGen(g => (g && g.articleId === articleId ? { ...g, warns: [...(g.warns ?? []), ...frame.warnings] } : g))
             }
+            // ping：心跳帧，仅保活，无需处理
           } catch { /* ignore parse error */ }
         }
       }
@@ -248,6 +269,7 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
         setGen(g => (g && g.articleId === articleId ? { ...g, err: (e as Error).message } : g))
       }
     } finally {
+      clearTimeout(hardTimer)
       abortRef.current = null
       setBusyKey(`gen:${articleId}`, false)
       // 成功即收起并提示（动态流会出现草稿卡）；出错保留卡片供阅读
@@ -423,22 +445,20 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
   const actions: FeedCardActions = {
     onWrite: h => { void writeHotspot(h) },
 
-    // 草稿卡「通过并发布」：先批准全部待审计划，再逐条发布（单条失败继续）
+    // 草稿卡「通过审批」：文章过审（唯一审核闸）；已到点的计划立即发布（即时反馈），
+    // 未来排期由调度器到点自动执行——「文章通过审批 + 排期到点 = 自动发布」。
     onApprove: async (article, plans) => {
       setBusyKey(`approve:${article.id}`, true)
       setError(null)
       try {
-        for (const p of plans) {
-          if (p.state === 'pending-review') {
-            await apiPost('/api/media/plan/approve', { id: p.id })
-          }
-        }
-        for (const p of plans) {
+        await apiPost('/api/media/article/approve', { id: article.id, approved: true })
+        const due = plans.filter(p => p.scheduledAt <= Date.now())
+        for (const p of due) {
           try {
             await apiPost('/api/media/plan/run', { planId: p.id })
           } catch { /* 单条失败不阻塞其余平台 */ }
         }
-        showToast('已全部发布，回执稍后出现在动态流')
+        showToast(due.length > 0 ? '已通过并发布，回执稍后出现在动态流' : '已通过审批，到点自动发布')
         await loadFeed()
       } catch (e) {
         showError(e instanceof Error ? e.message : String(e))
@@ -1101,6 +1121,7 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
                   initialTab={contentTab}
                   onEdit={a => { actions.onEdit(a) }}
                   onRegenerate={async a => { actions.onRegenerate(a) }}
+                  onWrite={async (a, accountId) => { await runGenerate(a.id, a.title, undefined, undefined, accountId) }}
                   onError={showError}
                 />
               )}
@@ -1118,6 +1139,7 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
               {page === 'settings' && (
                 <SettingsPage
                   wsRoot={wsRoot}
+                  wsSuggested={wsSug}
                   onSetWsRoot={setWsRoot}
                   onError={showError}
                 />

@@ -452,7 +452,7 @@ export interface PlanChatSnapshot {
   /** 今天日期（YYYY-MM-DD），模型据此把「周四」落到具体日期。 */
   today: string
   /** 本期已占档期的计划（含待排槽）——模型必须逐条说明保留还是移除。 */
-  plans: { id: string; when: string; article: string | null }[]
+  plans: { id: string; when: string; article: string | null; topic: string | null }[]
 }
 
 /** 模型输出的整期提案（服务端校验通过后才允许落库）。 */
@@ -464,6 +464,8 @@ export interface PlanProposal {
   keep: string[]
   /** 要移除的本期计划 id（服务端只允许移除待排槽）。 */
   remove: string[]
+  /** 本期选题清单（按计划发布顺序）：服务端按顺序配到新增档期上；缺省 = 不配选题。 */
+  topics: string[]
 }
 
 export interface PlanChatOut {
@@ -471,15 +473,20 @@ export interface PlanChatOut {
   reply: string | null
   /** 提案；null = 信息不足，只有 reply（追问）。 */
   proposal: PlanProposal | null
+  /** 内容方向建议（账号未设方向 / 用户说不知道发什么时给出）；缺省 = 无。 */
+  pillarSuggestions: string[]
 }
 
 function planChatSystem(snapshot: PlanChatSnapshot): string {
   const planLines = snapshot.plans.length
-    ? snapshot.plans.map(p => `- ${p.id}｜${p.when}｜${p.article === null ? '待排（还没选文章）' : `已配文章《${p.article}》`}`)
+    ? snapshot.plans.map((p) => {
+      const what = p.article !== null ? `已配文章《${p.article}》` : p.topic !== null ? `待排 · 选题：${p.topic}` : '待排（还没定选题）'
+      return `- ${p.id}｜${p.when}｜${what}`
+    })
     : ['（本期还没有任何档期）']
   return [
     '你是自媒体运营助理的发布计划规划器。根据账号现状与用户要求，输出一份「整期提案」，只输出 JSON，不要输出任何其他文字。',
-    'JSON 格式：{"reply":"给用户看的中文说明或反问","proposal":{"period":"week|month","target":整数,"slots":["HH:mm",...],"keep":["计划id"],"remove":["计划id"]}}',
+    'JSON 格式：{"reply":"给用户看的中文说明或反问","proposal":{"period":"week|month","target":整数,"slots":["HH:mm",...],"keep":["计划id"],"remove":["计划id"],"topics":["选题1","选题2"]},"pillarSuggestions":["内容方向1"]} ',
     'proposal 为 null 表示信息不足，此时只给 reply。',
     '规则：',
     '1. 用户表述里看不出「发几篇 / 什么周期」时，proposal 输出 null，reply 用一句自然的中文反问，一次只问最关键的一个。',
@@ -487,8 +494,11 @@ function planChatSystem(snapshot: PlanChatSnapshot): string {
     '3. slots：发布偏好时段（24 小时制 HH:mm）。只能沿用账号现有偏好时段，或用户明确说出的时刻；绝对不许凭空编造时间。',
     '4. 本期已占档期的计划（见下方清单）必须逐条放进 keep 或 remove，既不能遗漏，也不能同时出现在两边。',
     '   keep = 保留这条不动；remove = 移除这条（只能移除「待排」的档期；带文章的正式计划不能移除，想调整就在 reply 里说明）。',
-    '5. 新增档期由系统按「目标 − 本期已发 − 保留条数」自动推算，你不需要也不许给出具体日期时间。',
-    '6. 你的产出只是「排期档期」——具体发哪篇文章仍需用户在「发布节奏」里为每条档期选文章；reply 里不要承诺替用户选定选题或写完文章。',
+    '5. topics：本期选题清单（可执行的选题标题，不是方向词），按计划发布顺序排列，数量等于 target 减本期已发（可少给但别多给）。',
+    '   新增档期的具体日期时间由系统按偏好时段自动推算，并把你的 topics 按顺序逐条配上；你不许给出具体日期时间。',
+    '   选题要贴合账号内容方向与用户这句输入；用户没给选题时你主动提案（这就是你的职责），用户点名了就照用。',
+    '6. 用户不知道发什么 / 内容方向未设时：在 reply 里给出解读与建议，同时输出 pillarSuggestions（3-4 个内容方向，短语）。',
+    '   用户对方向拍板后（如「就按你说的」），下一步会保存；文章写作仍是后续步骤，reply 里说明选题已配上、文章之后在「发布节奏」里逐条生成或选择。',
     '7. 若账号当前没有偏好时段、用户也没说想几点发，proposal 输出 null，reply 反问一次「想几点发（可以给几个时段）」。',
     '8. 只输出 JSON，不要 markdown 代码块，不要在 JSON 之外写任何文字。',
     '',
@@ -497,7 +507,7 @@ function planChatSystem(snapshot: PlanChatSnapshot): string {
     `今天：${snapshot.today}`,
     `本期：${snapshot.periodLabel}（period=${snapshot.period}）`,
     `当前目标：${snapshot.target > 0 ? `${snapshot.target} 篇` : '未设目标'}；当前偏好时段：${snapshot.slots.length ? snapshot.slots.join('、') : '未设'}`,
-    `账号内容方向：${snapshot.pillars.length ? snapshot.pillars.join('、') : '未设（reply 里可顺带提醒到「账号管理」补上内容方向）'}`,
+    `账号内容方向：${snapshot.pillars.length ? snapshot.pillars.join('、') : '未设（用户没头绪时按平台惯例给 pillarSuggestions 建议）'}`,
     `本期已成功发布：${snapshot.published} 篇`,
     '本期已占档期的计划（id｜时间｜状态）：',
     ...planLines,
@@ -524,11 +534,14 @@ export function parsePlanChatJson(raw: string): PlanChatOut | null {
   const end = raw.lastIndexOf('}')
   if (start < 0 || end <= start) return null
   try {
-    const obj = JSON.parse(raw.slice(start, end + 1)) as { reply?: unknown; proposal?: unknown }
+    const obj = JSON.parse(raw.slice(start, end + 1)) as { reply?: unknown; proposal?: unknown; pillarSuggestions?: unknown }
     const reply = typeof obj.reply === 'string' && obj.reply.trim() !== '' ? obj.reply.trim() : null
+    const pillarSuggestions = Array.isArray(obj.pillarSuggestions)
+      ? obj.pillarSuggestions.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map(x => x.trim())
+      : []
     const rawProposal = obj.proposal
     if (rawProposal === undefined || rawProposal === null) {
-      return reply === null ? null : { reply, proposal: null }
+      return reply === null ? null : { reply, proposal: null, pillarSuggestions }
     }
     if (typeof rawProposal !== 'object' || Array.isArray(rawProposal)) return null
     const p = rawProposal as Record<string, unknown>
@@ -537,8 +550,9 @@ export function parsePlanChatJson(raw: string): PlanChatOut | null {
     const slots = Array.isArray(p.slots) ? p.slots.filter((x): x is string => typeof x === 'string') : null
     const keep = Array.isArray(p.keep) ? p.keep.filter((x): x is string => typeof x === 'string') : null
     const remove = Array.isArray(p.remove) ? p.remove.filter((x): x is string => typeof x === 'string') : null
+    const topics = Array.isArray(p.topics) ? p.topics.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map(x => x.trim()) : []
     if (period === null || target === null || slots === null || keep === null || remove === null) return null
-    return { reply, proposal: { period, target, slots, keep, remove } }
+    return { reply, proposal: { period, target, slots, keep, remove, topics }, pillarSuggestions }
   } catch {
     return null
   }

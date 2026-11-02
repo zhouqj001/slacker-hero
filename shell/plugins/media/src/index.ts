@@ -52,9 +52,24 @@ export async function apply(ctx: Context, config: MediaConfig): Promise<void> {
     'media: agent tools',
   )
 
-  // 定时发布调度器：默认关闭；开关可在「设置」页运行期切换（存 media domain global，
-  // 因为壳每次启动会用模板覆盖 profile 配置文件，配置文件的改动不持久）。
-  // 基础轮询 15s，按有效 tickSeconds 节流；只有 autoRun 为真时才真正执行。
+  // 一次性迁移：计划审核闸已取消（审核只在文章层），存量待审计划全部放行——
+  // 误发防护由文章审核闸承担（未过审文章到点会被调度器跳过，不会误发）。
+  ctx.effect(
+    () => {
+      void (async () => {
+        for (const [id, p] of domain.table('plan').entries()) {
+          if (p.state === 'pending-review') {
+            await domain.table('plan').update(id, (cur) => ({ ...cur, state: 'approved' }))
+          }
+        }
+      })()
+      return () => Promise.resolve()
+    },
+    'media: 迁移存量待审计划',
+  )
+
+  // 定时发布调度器：常开（无开关——发布由「文章通过审批」这一道闸把守，
+  // 未过审的文章到点只会被跳过）。基础轮询 15s，按有效 tickSeconds 节流。
   // 巡检核心在 api.ts#runSchedulerOnce（/scheduler/tick 手动触发也走它）。
   ctx.effect(
     () => {
@@ -62,11 +77,8 @@ export async function apply(ctx: Context, config: MediaConfig): Promise<void> {
       const timer = setInterval(() => {
         void (async () => {
           schedulerState.timerTicks += 1
+          if (schedulerState.running) return
           const g = domain.global.get() as Record<string, unknown>
-          const autoRun = typeof g['scheduler:autoRun'] === 'boolean'
-            ? g['scheduler:autoRun'] as boolean
-            : config.publish.autoRun
-          if (schedulerState.running || !autoRun) return
           const tickSeconds = Math.max(
             15,
             typeof g['scheduler:tickSeconds'] === 'number'
@@ -86,7 +98,7 @@ export async function apply(ctx: Context, config: MediaConfig): Promise<void> {
           }
         })()
       }, BASE_TICK_MS)
-      console.info('[media/scheduler] 定时发布调度器就绪（设置页可开关）')
+      console.info('[media/scheduler] 定时发布调度器就绪（文章过审 + 到点 = 自动发布）')
       return () => clearInterval(timer)
     },
     'media: publish scheduler',

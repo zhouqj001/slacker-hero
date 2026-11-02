@@ -168,9 +168,11 @@ export function ContentPage(props: {
   initialTab: ContentTab
   onEdit: (article: Article) => void
   onRegenerate: (article: Article) => Promise<void>
+  /** 按选题让 AI 写一篇新文章（SSE 进度卡由面板上层展示）；accountId 决定写作人设与内容方向。 */
+  onWrite: (article: Article, accountId: string) => Promise<void>
   onError: (msg: string) => void
 }): JSX.Element {
-  const { accounts, initialTab, onEdit, onRegenerate, onError } = props
+  const { accounts, initialTab, onEdit, onRegenerate, onWrite, onError } = props
   const [tab, setTab] = useState<ContentTab>(initialTab)
   const [rows, setRows] = useState<ContentRow[]>([])
   /** 待排档期（articleId=null 的计划）：不属于任何文章，只出现在发布节奏的月历/账号泳道。 */
@@ -484,6 +486,37 @@ export function ContentPage(props: {
     }
   }, [load, onError])
 
+  /**
+   * 按这条档期的选题让 AI 写一篇新文章：建空稿 → 填进档期（变正式计划）→ SSE 会话写作。
+   * 与「派稿」同一条链路：人设/内容方向从档期账号带出；进度与结果在面板的生成卡里展示。
+   */
+  const aiWriteSlot = useCallback(async (plan: Plan) => {
+    const title = (plan.topic ?? '').trim()
+    if (title === '') {
+      onError('这条档期还没定选题：先「改这条」补上选题，再让 AI 写。')
+      return
+    }
+    if (!window.confirm(`让 AI 按选题《${title}》写一篇文章，并填进 ${fmtPlanWhen(plan.scheduledAt)} 这条档期？`)) return
+    setPlanBusyId(plan.id)
+    onError('')
+    try {
+      const art = await apiPost<Article>('/api/media/article/save', {
+        title, bodyMd: '', status: 'draft', topic: { manual: true },
+      })
+      await apiPost('/api/media/plan/save', { id: plan.id, articleId: art.id, platform: plan.platform })
+      setFillPlan(null)
+      await load()
+      // 写作可能要几分钟：完成 / 出错都回来刷新节奏（错误详情在生成卡里看）
+      await onWrite(art, plan.accountId)
+      await load()
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+      await load()
+    } finally {
+      setPlanBusyId(null)
+    }
+  }, [load, onError, onWrite])
+
   // ---------------------------------------------------------- 单条计划微调（方案 A：不走大模型）
   // 改时间 / 换文章 / 换账号 / 移除都在这里手改，是无 LLM 或提案不合规时的兜底路径。
   const adjustDlgRef = useRef<HTMLDialogElement | null>(null)
@@ -491,6 +524,7 @@ export function ContentPage(props: {
   const [adjustAt, setAdjustAt] = useState('')
   const [adjustArticleId, setAdjustArticleId] = useState('')
   const [adjustAcctId, setAdjustAcctId] = useState('')
+  const [adjustTopic, setAdjustTopic] = useState('')
 
   useEffect(() => {
     const d = adjustDlgRef.current
@@ -517,6 +551,7 @@ export function ContentPage(props: {
     setAdjustAt(toLocalInput(plan.scheduledAt))
     setAdjustArticleId(plan.articleId ?? '')
     setAdjustAcctId(plan.accountId)
+    setAdjustTopic(plan.topic ?? '')
   }, [])
 
   /** 保存微调：时间 / 文章（空=清成待排槽）/ 账号（平台随账号走）一次性提交。 */
@@ -541,6 +576,7 @@ export function ContentPage(props: {
         platform: acct.platform,
         accountId: acct.id,
         scheduledAt: at,
+        topic: adjustTopic.trim(),
       })
       setAdjustPlan(null)
       await load()
@@ -549,7 +585,7 @@ export function ContentPage(props: {
     } finally {
       setPlanBusyId(null)
     }
-  }, [adjustAcctId, adjustArticleId, adjustAt, adjustPlan, accounts, load, onError])
+  }, [adjustAcctId, adjustArticleId, adjustAt, adjustTopic, adjustPlan, accounts, load, onError])
 
   // ---------------------------------------------------------- 对话规划（方案 B：一句话出整期提案）
   const chatDlgRef = useRef<HTMLDialogElement | null>(null)
@@ -616,13 +652,16 @@ export function ContentPage(props: {
     }
   }, [onRegenerate, load])
 
-  /** 送审：approve=true 置「已通过」，false 退回「编辑中」。 */
+  /** 送审：approve=true 置「已通过」（名下待审计划一并放行，到点自动发），false 退回「编辑中」（已批未发计划撤回）。 */
   const toggleApprove = useCallback(async (a: Article) => {
     const approve = a.status !== 'approved'
     setBusyId(a.id)
     onError('')
     try {
-      await apiPost('/api/media/article/approve', { id: a.id, approved: approve })
+      const res = await apiPost<{ planSynced?: number }>('/api/media/article/approve', { id: a.id, approved: approve })
+      if (approve && (res.planSynced ?? 0) > 0) {
+        onError(`已同步放行 ${res.planSynced} 条发布计划，到点自动发布`)
+      }
       await load()
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e))
@@ -695,7 +734,7 @@ export function ContentPage(props: {
       if (idx >= 0 && idx < cells.length) cells[idx].plans.push({ ...p, articleTitle })
     }
     for (const r of calRows) for (const p of r.plans) put(p, r.article.title)
-    for (const p of calSlots) put(p, SLOT_TITLE)
+    for (const p of calSlots) put(p, p.topic ?? SLOT_TITLE)
     for (const c of cells) c.plans.sort((a, b) => a.scheduledAt - b.scheduledAt)
     return cells
   }, [cal, calRows, calSlots])
@@ -1102,7 +1141,7 @@ export function ContentPage(props: {
                                   <span className={`${s.dot} ${s.calStIdle}`} />
                                   <span className={s.laneWhen}>{fmtPlanWhen(p.scheduledAt)}</span>
                                   <div className={s.dayMain}>
-                                    <div className={s.dayT}>{SLOT_TITLE}</div>
+                                    <div className={s.dayT}>{p.topic ?? SLOT_TITLE}</div>
                                   </div>
                                   <span className={s.dayState}>待排</span>
                                   <span className={s.rowActs}>
@@ -1114,6 +1153,17 @@ export function ContentPage(props: {
                                     >
                                       选文章
                                     </button>
+                                    {(p.topic ?? '').trim() !== '' && (
+                                      <button
+                                        className={s.chipBtn}
+                                        type="button"
+                                        disabled={planBusyId === p.id}
+                                        title={`按选题《${p.topic}》让 AI 写一篇新文章`}
+                                        onClick={() => { void aiWriteSlot(p) }}
+                                      >
+                                        AI 写稿
+                                      </button>
+                                    )}
                                     <button
                                       className={s.chipBtn}
                                       type="button"
@@ -1150,6 +1200,15 @@ export function ContentPage(props: {
                                       onClick={() => openAdjust(p)}
                                     >
                                       改这条
+                                    </button>
+                                    <button
+                                      className={s.chipBtn}
+                                      type="button"
+                                      disabled={planBusyId === p.id}
+                                      title="移除这条计划（文章保留，可再排）"
+                                      onClick={() => { void removePlan(p) }}
+                                    >
+                                      移除
                                     </button>
                                   </span>
                                 </div>
@@ -1208,7 +1267,7 @@ export function ContentPage(props: {
                         {new Date(p.scheduledAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}
                       </span>
                       <div className={s.dayMain}>
-                        <div className={s.dayT}>{article?.title ?? SLOT_TITLE}</div>
+                        <div className={s.dayT}>{article?.title ?? p.topic ?? SLOT_TITLE}</div>
                         <div className={s.dayMeta}>
                           {PLATFORM_LABEL[p.platform] ?? p.platform}
                           <span>{accounts.find(a => a.id === p.accountId)?.displayName ?? '账号已删除'}</span>
@@ -1221,6 +1280,17 @@ export function ContentPage(props: {
                             选文章
                           </button>
                         )}
+                        {article === undefined && (p.topic ?? '').trim() !== '' && (
+                          <button
+                            className={s.chipBtn}
+                            type="button"
+                            disabled={planBusyId === p.id}
+                            title={`按选题《${p.topic}》让 AI 写一篇新文章`}
+                            onClick={(e) => { e.stopPropagation(); void aiWriteSlot(p) }}
+                          >
+                            AI 写稿
+                          </button>
+                        )}
                         <button
                           className={s.chipBtn}
                           type="button"
@@ -1229,11 +1299,20 @@ export function ContentPage(props: {
                         >
                           改这条
                         </button>
+                        <button
+                          className={s.chipBtn}
+                          type="button"
+                          disabled={planBusyId === p.id}
+                          title="移除这条计划（文章保留，可再排）"
+                          onClick={(e) => { e.stopPropagation(); void removePlan(p) }}
+                        >
+                          移除
+                        </button>
                       </span>
                     </div>
                   )
                 })}
-                <div className={s.dayHint}>点某条可打开编辑器；待排档期点「选文章」把它填成正式计划。</div>
+                <div className={s.dayHint}>点某条可打开编辑器；待排档期可「选文章」填成正式计划，已定选题的可「AI 写稿」直接生成。计划到点自动发布（文章须已通过审批）。</div>
               </div>
             )}
           </div>
@@ -1371,6 +1450,19 @@ export function ContentPage(props: {
               </div>
             </header>
             <div className={s.pdBody}>
+              {(fillPlan.topic ?? '').trim() !== '' && (
+                <div className={s.pdNote}>
+                  这条档期已定选题《{fillPlan.topic}》——不想挑旧文章？
+                  <button
+                    className={s.chipBtn}
+                    type="button"
+                    disabled={planBusyId === fillPlan.id}
+                    onClick={() => { void aiWriteSlot(fillPlan) }}
+                  >
+                    {planBusyId === fillPlan.id ? '写作中…' : '让 AI 按选题写一篇'}
+                  </button>
+                </div>
+              )}
               {rows.length === 0 && (
                 <div className={s.pdEmpty}>还没有任何文章：先去「选题库」把选题写成文章，再回来填这条档期。</div>
               )}
@@ -1425,6 +1517,16 @@ export function ContentPage(props: {
                     value={adjustAt}
                     disabled={planBusyId === adjustPlan.id}
                     onChange={e => setAdjustAt(e.target.value)}
+                  />
+                </label>
+                <label className={s.adField}>
+                  <span className={s.adLbl}>选题（这条发什么，留空 = 未定）</span>
+                  <input
+                    className={s.input}
+                    value={adjustTopic}
+                    placeholder="（未定选题）"
+                    disabled={planBusyId === adjustPlan.id}
+                    onChange={e => setAdjustTopic(e.target.value)}
                   />
                 </label>
                 <label className={s.adField}>

@@ -41,7 +41,7 @@ import {
   articleAssetRoute, assetRoute, assetsListRoute, cleanupAssets, illustrateArticle,
   illustrateSpots, listFigureRefs, listFigureSpots, redrawFigures, type IllustrateProgress,
 } from './assets.ts'
-import { IMAGE_PRESETS, imageAdapterStatus, imageGenRuntime } from './imagegen.ts'
+import { IMAGE_PRESETS, IMAGE_PROTOCOLS, imageAdapterStatus, imageGenRuntime, normalizeProtocol } from './imagegen.ts'
 import { browserPool } from './platforms/browser.ts'
 import { resolveVideoAdapter, videoAdapterStatus } from './videogen.ts'
 import {
@@ -524,12 +524,20 @@ function wsTask(task: Promise<void>): void {
   task.catch(err => console.warn('[media/workspace] 写文件失败:', err instanceof Error ? err.message : String(err)))
 }
 
+/** 全自动发布开关：domain global 运行期覆盖优先（设置页可改），否则回落插件配置。 */
+function effectiveAutoRelease(domain: MediaDomain, config: MediaConfig): boolean {
+  const g = domain.global.get() as Record<string, unknown>
+  const v = g['publish:autoRelease']
+  return typeof v === 'boolean' ? v : config.publish.autoRelease
+}
+
 /** 适配器选项（Config.publish → adapter opts）。 */
-function adapterOpts(config: MediaConfig) {
+function adapterOpts(config: MediaConfig, autoRelease = config.publish.autoRelease) {
   return {
     channel: config.publish.browserChannel,
     headless: config.publish.headless,
     wechatDirectSend: config.publish.wechatDirectSend,
+    autoRelease,
   }
 }
 
@@ -620,6 +628,8 @@ export async function runPlanCore(
   }
 
   await domain.table('plan').update(plan.id, (current) => ({ ...current, state: 'publishing' }))
+  // 全自动发布开关按库配置解析一次，本次执行的登录校验/发布/确认轮询共用同一取值
+  const opts = adapterOpts(config, effectiveAutoRelease(domain, config))
 
   const recordPublish = async (rec: {
     state: 'success' | 'failed' | 'degraded-manual' | 'awaiting-manual'
@@ -644,7 +654,7 @@ export async function runPlanCore(
     // 登录态失效即停：账号置 expired，计划回 approved 等人工重扫，绝不重试。
     // 草稿优先平台（autoPublish=false）跳过登录校验，直接产出降级草稿包。
     if (adapter.autoPublish !== false) {
-      const loggedIn = await adapter.checkLogin(account, adapterOpts(config))
+      const loggedIn = await adapter.checkLogin(account, opts)
       if (!loggedIn) {
         await domain.table('account').update(account.id, (current) => ({
           ...current, status: 'expired', lastLoginCheckAt: Date.now(),
@@ -668,7 +678,7 @@ export async function runPlanCore(
         coverMissingReason: cover.reason,
         assetDir: assetDir === '' ? undefined : assetDir,
       },
-      adapterOpts(config),
+      opts,
     )
 
     if (outcome.state === 'success') {
@@ -751,7 +761,7 @@ function startManualConfirm(
 ): void {
   const confirm = ctx.adapter.confirmManualPublish
   if (!confirm) return
-  const opts = adapterOpts(config)
+  const opts = adapterOpts(config, effectiveAutoRelease(domain, config))
   void (async () => {
     try {
       const hit = await confirm.call(ctx.adapter, ctx.account, opts, {
@@ -2974,6 +2984,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
         ok: true,
         data: {
           tickSeconds,
+          autoRelease: effectiveAutoRelease(domain, config),
           minGapMinutes: config.publish.minGapMinutes,
           dailyLimitPerAccount: config.publish.dailyLimitPerAccount,
           lastRunAt: schedulerState.lastRunAt,
@@ -3015,7 +3026,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     methods: ['POST'],
     requestBody: 'buffered',
     fetch: async (request) => {
-      const body = await readJson<{ tickSeconds?: number }>(request)
+      const body = await readJson<{ tickSeconds?: number; autoRelease?: boolean }>(request)
       if (!body) {
         return json({ ok: false, code: 'INVALID_REQUEST', message: 'body 不能为空' }, 400)
       }
@@ -3023,10 +3034,20 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
       if (typeof body.tickSeconds === 'number' && Number.isFinite(body.tickSeconds)) {
         g['scheduler:tickSeconds'] = Math.max(15, Math.round(body.tickSeconds))
       }
+      if (typeof body.autoRelease === 'boolean') {
+        g['publish:autoRelease'] = body.autoRelease
+      }
       await domain.global.set(g)
       return json({
         ok: true,
-        data: { tickSeconds: g['scheduler:tickSeconds'] },
+        data: {
+          tickSeconds: typeof g['scheduler:tickSeconds'] === 'number'
+            ? g['scheduler:tickSeconds'] as number
+            : config.publish.tickSeconds,
+          autoRelease: typeof g['publish:autoRelease'] === 'boolean'
+            ? g['publish:autoRelease'] as boolean
+            : config.publish.autoRelease,
+        },
       })
     },
   }
@@ -3113,10 +3134,11 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
           .filter(m => m.alias !== '' || m.id !== '')
       // apiKey 省略 = 不改；显式空串 = 清空（渠道变不可用，UI 会标出来）。
       const apiKey = body.apiKey === undefined ? (prev?.apiKey ?? '') : body.apiKey.trim()
-      // protocol 省略 = 保留原值（新渠道缺省 openai 方言）。
-      const protocol = body.protocol === 'dashscope' ? 'dashscope'
-        : body.protocol === 'openai' ? 'openai'
-          : (prev?.protocol ?? 'openai')
+      // protocol 省略 = 保留原值；给了不认识的值也保留原值（不静默降级成 openai）。
+      const known: readonly string[] = IMAGE_PROTOCOLS
+      const protocol = body.protocol === undefined || !known.includes(body.protocol)
+        ? (prev?.protocol ?? 'openai')
+        : normalizeProtocol(body.protocol)
       const next = [...channels.filter(c => c.id !== id), {
         id,
         name: (body.name ?? prev?.name ?? '').trim() || `渠道 ${channels.length + 1}`,

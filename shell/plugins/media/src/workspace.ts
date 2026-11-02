@@ -13,6 +13,7 @@
  * @module @slacker/media/workspace
  */
 import { mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
+import * as nodeOs from 'node:os'
 import * as nodePath from 'node:path'
 import type { z } from 'zod'
 import { ArticleSchema, PlanSchema, type MediaDomain } from './domain.ts'
@@ -48,6 +49,14 @@ const PLATFORM_DIR: Record<string, string> = {
 export function workspaceRoot(domain: MediaDomain): string {
   const v = (domain.global.get() as Record<string, unknown>)[ROOT_KEY]
   return typeof v === 'string' ? v : ''
+}
+
+/**
+ * 建议的专用工作区：<用户主目录>/媒体工作台。
+ * 设置页「一键创建并使用」用它，免去手填路径；目录不存在时 setWorkspaceRoot 会递归创建。
+ */
+export function suggestWorkspaceRoot(): string {
+  return nodePath.join(nodeOs.homedir(), '媒体工作台')
 }
 
 /**

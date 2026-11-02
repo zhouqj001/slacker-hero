@@ -36,6 +36,8 @@ export interface AdapterOptions {
   channel: string
   headless: boolean
   wechatDirectSend: boolean
+  /** 全自动发布：内容填完后由程序点最终发布按钮（默认关 = 半自动交人工）。 */
+  autoRelease: boolean
 }
 
 /** 降级草稿包：正文/HTML/直达链接，供 UI 粘贴引导。 */

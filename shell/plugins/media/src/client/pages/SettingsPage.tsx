@@ -22,6 +22,8 @@ const STAFF_TONES = ['#4d6bfe', '#e89005', '#17b26a', '#8a5cf6']
 
 interface Props {
   wsRoot: string
+  /** 服务端建议的专用工作区路径（空串 = 不可用）。 */
+  wsSuggested: string
   onSetWsRoot: (root: string) => void
   onError: (msg: string) => void
 }
@@ -39,8 +41,8 @@ interface Alignment {
 
 /** GET/POST /api/media/scheduler 载荷。 */
 interface SchedulerState {
-  autoRun: boolean
   tickSeconds: number
+  autoRelease: boolean
   minGapMinutes: number
   dailyLimitPerAccount: number
   lastRunAt: number | null
@@ -56,8 +58,8 @@ interface TickResult {
   dryRun: boolean
 }
 
-/** 出图协议方言：openai（image_size 字段）/ dashscope（阿里云百炼，size 字段）。 */
-type ImageProtocol = 'openai' | 'dashscope'
+/** 出图协议方言：openai（image_size）/ dashscope（size）/ modelscope（异步任务）/ cloudflare（免费额度）。 */
+type ImageProtocol = 'openai' | 'dashscope' | 'modelscope' | 'cloudflare' | 'pollinations'
 
 /** 预设渠道（服务端内置，点一下预填端点和模型）。 */
 interface ImagePreset {
@@ -99,7 +101,7 @@ interface ChannelDraft {
 }
 
 export function SettingsPage(props: Props): JSX.Element {
-  const { wsRoot, onSetWsRoot, onError } = props
+  const { wsRoot, wsSuggested, onSetWsRoot, onError } = props
   const [list, setList] = useState<Persona[]>([])
   const [editing, setEditing] = useState<Persona | null>(null)
   const chat = useNlChat<PersonaFields>('persona')
@@ -253,16 +255,16 @@ export function SettingsPage(props: Props): JSX.Element {
 
   useEffect(() => { void loadSched() }, [loadSched])
 
-  const saveSched = async (next: { autoRun?: boolean; tickSeconds?: number }): Promise<void> => {
+  const saveSched = async (next: { tickSeconds?: number; autoRelease?: boolean }): Promise<void> => {
     setSchedBusy(true)
     setSchedNote(null)
     try {
-      const res = await apiPost<{ autoRun?: boolean; tickSeconds?: number }>('/api/media/scheduler/save', next)
+      const res = await apiPost<{ tickSeconds?: number; autoRelease?: boolean }>('/api/media/scheduler/save', next)
       setSched(s => (s ? { ...s, ...res } : s))
       setSchedNote(
-        next.autoRun === undefined
-          ? '已保存轮询间隔'
-          : next.autoRun ? '定时发布已开启' : '定时发布已关闭',
+        typeof next.autoRelease === 'boolean'
+          ? (next.autoRelease ? '已开启全自动发布：填完后程序自动点「预览并发布」' : '已关闭全自动发布：填完后等你手动点「预览并发布」')
+          : '已保存轮询间隔',
       )
     } catch (e) {
       setSchedNote(e instanceof Error ? e.message : String(e))
@@ -425,6 +427,22 @@ export function SettingsPage(props: Props): JSX.Element {
     }
   }
 
+  /** 一键创建并启用建议的专用工作区（目录不存在时服务端会递归创建）。 */
+  const createSuggested = async (): Promise<void> => {
+    setWsBusy(true)
+    setWsNote(null)
+    try {
+      const res = await apiPost<{ root: string }>('/api/media/workspace/set', { root: wsSuggested })
+      onSetWsRoot(res.root)
+      setWsInput(res.root)
+      setWsNote(`已创建并启用专用工作区：${res.root}`)
+    } catch (e) {
+      setWsNote(e instanceof Error ? e.message : String(e))
+    } finally {
+      setWsBusy(false)
+    }
+  }
+
   const pickWs = async (): Promise<void> => {
     setWsNote(null)
     try {
@@ -569,6 +587,15 @@ export function SettingsPage(props: Props): JSX.Element {
             <span className={s.pathText}>{wsRoot || '未设置（文章 / 账号 / 规划不会落盘）'}</span>
             <button className={s.btn} type="button" onClick={() => { void pickWs() }}>选择文件夹</button>
           </div>
+          {wsSuggested !== '' && wsSuggested !== wsRoot && (
+            <div className={s.pathBar}>
+              <span className={s.tiny}>专用</span>
+              <span className={s.pathText}>{wsSuggested}</span>
+              <button className={`${s.btn} ${s.btnPrimary}`} type="button" disabled={wsBusy} onClick={() => { void createSuggested() }}>
+                {wsBusy ? '创建中…' : '一键创建并使用'}
+              </button>
+            </div>
+          )}
           <div className={s.formGrid}>
             <div className={`${s.formCol} ${s.formFull}`}>
               <div className={s.fieldLabel}>工作文件夹路径</div>
@@ -637,7 +664,9 @@ export function SettingsPage(props: Props): JSX.Element {
           )}
 
           {chDrafts.map((d, i) => {
-            const ready = d.baseUrl !== '' && (d.hasApiKey || d.keyInput.trim() !== '') && d.models.some(m => m.id.trim() !== '')
+            // pollinations 匿名直链没有 key，不必强求（与 imagegen.channelReady 保持一致）
+            const needKey = d.protocol !== 'pollinations'
+            const ready = d.baseUrl !== '' && (!needKey || d.hasApiKey || d.keyInput.trim() !== '') && d.models.some(m => m.id.trim() !== '')
             const isDefault = d.id !== '' && d.id === imgGen?.defaultChannelId
             return (
               <div key={d.uid} className={s.subCard}>
@@ -671,6 +700,9 @@ export function SettingsPage(props: Props): JSX.Element {
                     >
                       <option value="openai">OpenAI 兼容（字段 image_size）</option>
                       <option value="dashscope">阿里云百炼（字段 size）</option>
+                      <option value="modelscope">魔搭 ModelScope（异步任务，免费档）</option>
+                      <option value="cloudflare">Cloudflare Workers AI（免费额度）</option>
+                      <option value="pollinations">Pollinations（零配置，限速 45s/张）</option>
                     </select>
                   </div>
                   <div className={`${s.formCol} ${s.formFull}`}>
@@ -695,7 +727,7 @@ export function SettingsPage(props: Props): JSX.Element {
                     />
                   </div>
                   <div className={`${s.formCol} ${s.formFull}`}>
-                    <div className={s.fieldLabel}>模型（短名 = 界面显示名，id = 上游调用名；出图取第一个填了 id 的）</div>
+                    <div className={s.fieldLabel}>模型（短名 = 界面显示名，id = 上游调用名；出图用排在最前的那个，可用「置顶」切换便宜/免费档）</div>
                     {d.models.map((m, j) => (
                       <div className={s.inlineFields} key={j}>
                         <input
@@ -712,6 +744,15 @@ export function SettingsPage(props: Props): JSX.Element {
                           disabled={imgBusy}
                           onChange={e => { patchDraft(d.uid, { models: d.models.map((x, k) => (k === j ? { ...x, id: e.target.value } : x)) }) }}
                         />
+                        <button
+                          className={s.chipBtn}
+                          type="button"
+                          disabled={imgBusy || j === 0}
+                          title="把这一档排到最前，出图就改用它（不用删了重加）"
+                          onClick={() => { patchDraft(d.uid, { models: [...d.models.slice(j, j + 1), ...d.models.filter((_, k) => k !== j)] }) }}
+                        >
+                          置顶
+                        </button>
                         <button
                           className={`${s.chipBtn} ${s.chipBtnDanger}`}
                           type="button"
@@ -841,22 +882,23 @@ export function SettingsPage(props: Props): JSX.Element {
 
       {/* ------------------------------------------------ 定时发布 */}
       <div className={s.setSec}>
-        <div className={s.secTitle}>定时发布 <small>Scheduler · 到点自动执行「已审核通过」的计划</small></div>
+        <div className={s.secTitle}>定时发布 <small>Scheduler · 文章通过审批 + 排期到点 = 自动发布</small></div>
         <div className={s.secCard}>
+          <div className={s.tiny}>
+            无需开关，到点自动执行已通过审批的计划：逐条最小间隔 {sched?.minGapMinutes ?? 30} 分钟 / 每账号每日上限 {sched?.dailyLimitPerAccount ?? 3} 篇；
+            登录失效或达上限会自动停并保留待发计划，未通过审批的文章到点会被跳过。
+          </div>
           <div className={s.optList}>
             <label className={s.optRow}>
               <input
                 type="checkbox"
-                checked={!!sched?.autoRun}
+                checked={sched?.autoRelease ?? false}
                 disabled={schedBusy || !sched}
-                onChange={e => { void saveSched({ autoRun: e.target.checked }) }}
+                onChange={e => { void saveSched({ autoRelease: e.target.checked }) }}
               />
               <span>
-                开启定时自动发布
-                <em className={s.optHint}>
-                  逐条最小间隔 {sched?.minGapMinutes ?? 30} 分钟 / 每账号每日上限 {sched?.dailyLimitPerAccount ?? 3} 篇；
-                  登录失效或达上限会自动停并保留待发计划
-                </em>
+                全自动发布
+                <em className={s.optHint}>开启后填完正文/封面由程序精确点「预览并发布」；关闭 = 填好内容等你在浏览器里点最后一下（封面未就绪时不会自动发）</em>
               </span>
             </label>
           </div>

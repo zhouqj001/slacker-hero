@@ -11,8 +11,10 @@
  *    `添加至合集` / `预览` / `定时发布` / `预览并发布`。所以填完等自动保存即可，
  *    最终那一下由用户在窗口里点（平台侧发布动作不由程序执行）。
  * 3. **`button:has-text("发布")` 会同时命中「预览」和「预览并发布」**，
- *    后者一点就真发出去。因此本文件任何位置都不得出现对含「发布」按钮的 click；
- *    「程序零点击 + 人工点最终按钮」从结构上排除了这个风险，不要为了「省事」改回去。
+ *    后者一点就真发出去。默认（半自动）任何位置都不得点击含「发布」的按钮；
+ *    只有显式开启 `config.publish.autoRelease` 时，才由 `clickPreviewPublish`
+ *    以「innerText 严格等于『预览并发布』」的方式点一次（并避开「预览」）。
+ *    默认保持「程序零点击 + 人工点最终按钮」，不要无条件改回全自动。
  *
  * 「已发出」的判定看**作品管理页**里的卡片（实测卡片带 `已发布` 标签、
  * 标题 `<a href>` 指向 `https://www.toutiao.com/item/<gid>/`）：标题命中且不是草稿态
@@ -204,6 +206,68 @@ async function setCover(page: Page, filePath: string): Promise<{ ok: boolean; re
 
 /** 正文里的图片引用：`![图注](地址)`。 */
 const IMG_TOKEN_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g
+
+/* ── 全自动发布（config.publish.autoRelease，默认关）────────────────── */
+
+/**
+ * 点编辑器里的「预览并发布」。
+ *
+ * 选择器先用 `button:has-text("预览并发布")` 取候选，但**必须再校验 innerText
+ * 严格等于「预览并发布」**——同一条选择器在头条也能命中「预览」，误点后者只会弹预览，
+ * 而「预览」本身也常被写成「预览并发布」的短文案，所以只认精确文字，不认模糊匹配。
+ * 任何一步不确定都返回 ok=false（调用方降级为人工，不静默重试）。
+ */
+async function clickPreviewPublish(page: Page): Promise<{ ok: boolean; reason: string }> {
+  if (await detectRisk(page)) return { ok: false, reason: '点击前检测到安全验证' }
+  const cands = page.locator('button:has-text("预览并发布")')
+  const count = await cands.count().catch(() => 0)
+  let target: Locator | null = null
+  for (let i = 0; i < count; i++) {
+    const el = cands.nth(i)
+    if (!(await el.isVisible().catch(() => false))) continue
+    const text = (await el.innerText().catch(() => '')).replace(/\s+/g, '')
+    if (text === '预览并发布') { target = el; break }
+  }
+  if (!target) return { ok: false, reason: '没找到文字严格等于「预览并发布」的按钮（可能改版），请在浏览器里手动点' }
+  console.info('[media/toutiao] 自动发布：点击「预览并发布」')
+  try {
+    await target.click({ timeout: 10_000 })
+  } catch (err) {
+    return { ok: false, reason: `点击「预览并发布」失败：${err instanceof Error ? err.message : String(err)}` }
+  }
+  // 等平台提交 + 页面状态收敛，再判一次风控
+  await page.waitForTimeout(8000)
+  if (await detectRisk(page)) return { ok: false, reason: '点击后出现安全验证' }
+  return { ok: true, reason: '已点击「预览并发布」' }
+}
+
+/**
+ * 自动发布后的核实：开一个后台标签页查作品管理页，复用 `findPublishedWork` 的判定
+ * （标题 + 非草稿态 + 时间过滤），最多约 35 秒。取不到就交给后台确认轮询继续等。
+ */
+async function confirmOnListPage(
+  page: Page,
+  expected: { title: string; since: number },
+): Promise<{ url?: string; note?: string } | null> {
+  const probe = await page.context().newPage()
+  try {
+    await probe.goto(CONTENT_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 })
+    await probe.waitForTimeout(LIST_SETTLE_MS)
+    let hit = await findPublishedWork(probe, expected)
+    for (let i = 0; i < 3 && !hit; i++) {
+      await probe.waitForTimeout(10_000)
+      await probe.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {})
+      await probe.waitForTimeout(LIST_SETTLE_MS)
+      hit = await findPublishedWork(probe, expected)
+    }
+    return hit
+  } catch (err) {
+    console.info('[media/toutiao] 自动发布核实异常（转后台确认）:', err instanceof Error ? err.message : String(err))
+    return null
+  } finally {
+    await probe.close().catch(() => {})
+  }
+}
 
 /** 本机素材图引用的地址前缀（`/api/media/asset?id=<articleId>%2F<filename>`）。 */
 const ASSET_URL_PREFIX = '/api/media/asset?id='
@@ -612,18 +676,21 @@ export const toutiaoAdapter: PublishAdapter = {
   },
 
   /**
-   * 半自动发布：填题 → 填文 → 等自动保存 → **把窗口留给用户点「预览并发布」**。
+   * 发布：填题 → 填文 → 等自动保存 →
+   * - 默认（`opts.autoRelease=false`）：**把窗口留给用户点「预览并发布」**，停在 `awaiting-manual`；
+   * - 开启 `autoRelease` 且封面已就绪：精确点「预览并发布」并核验作品管理页，
+   *   检出返回 `success`，未检出仍回落 `awaiting-manual` 交后台确认。
    *
    * 与旧实现的区别：不再跳去草稿箱核对（一跳走，编辑器里填好的内容就从用户眼前消失了），
-   * 也**不再报 success**——那是把草稿当发布，会让计划被误标成「已发布」。
-   * 现在如实在 `awaiting-manual` 上停下，由 `confirmManualPublish` 在后台轮询确认。
-   * 页面保持打开（withPage 的 keepOpen），因为最终那一下必须由人在浏览器里点。
+   * 半自动时**不报 success**——那是把草稿当发布，会让计划被误标成「已发布」。
    */
   async publish(job: PublishJob, opts: AdapterOptions): Promise<PublishOutcome> {
     const { account, article } = job
     const draftPackage = toutiaoAdapter.draftExport(job)
     const { text: title, clipped } = clipTitle(article.title)
     const sourceMd = article.bodyMd || article.title
+    /** 本次提交起点：作品管理页的卡片时间用它过滤同名历史文章。 */
+    const startedAt = Date.now()
     // 诊断：正文到底带了几张图（「文章没插图」时靠这行定位）
     const imgRefs = (sourceMd.match(/!\[[^\]]*\]\(/g) ?? []).length
     console.info(`[media/toutiao] 编辑器正文：素材里共 ${imgRefs} 个图片引用，逐张上传到头条后插回原位`)
@@ -668,8 +735,10 @@ export const toutiaoAdapter: PublishAdapter = {
       // 5) 封面：程序直接把本机封面图上传进编辑器的「展示封面」控件
       //    （本地素材路径平台取不到，封面只能由程序代传一次；上传失败如实记录交人工）
       let coverNote: string
+      let coverOk = false
       if (job.coverPath) {
         const cover = await setCover(page, job.coverPath)
+        coverOk = cover.ok
         coverNote = cover.ok
           ? '封面已由程序上传进编辑器「展示封面」'
           : `封面自动上传没成功（${cover.reason}）`
@@ -687,7 +756,28 @@ export const toutiaoAdapter: PublishAdapter = {
       const editorText = await page.locator('body').innerText().catch(() => '')
       const saveM = /(草稿保存中[^\n]{0,12}|草稿已保存[^\n]{0,12}|已保存)/.exec(editorText)
 
-      const notes = ['标题与正文已填入头条编辑器，请在浏览器窗口里点「预览并发布」完成发布']
+      const notes: string[] = []
+      // 全自动发布（默认关）：封面没就绪绝不点发布，避免发出去一篇没封面的文章
+      if (opts.autoRelease && !coverOk) {
+        notes.push('自动发布未执行：封面未就绪，请确认封面后手动点「预览并发布」')
+      } else if (opts.autoRelease) {
+        const rel = await clickPreviewPublish(page)
+        notes.push(rel.ok ? '全自动发布：已点击「预览并发布」' : `自动发布未点击（${rel.reason}）`)
+        if (rel.ok) {
+          const hit = await confirmOnListPage(page, { title, since: startedAt })
+          if (hit) {
+            notes.push(hit.note ?? '作品管理页已检出本篇')
+            notes.push(coverNote)
+            if (img.uploaded > 0) notes.push(`正文 ${img.uploaded} 张本机配图已上传到头条并插回原位置`)
+            if (img.failed > 0) notes.push(`正文 ${img.failed} 张本机配图没能上传到头条，已从编辑器版里去掉`)
+            if (clipped) notes.push(`标题超 ${TITLE_MAX} 字已截断：${article.title} → ${title}`)
+            return { state: 'success', url: hit.url, note: notes.join('；') }
+          }
+          notes.push(`已点击发布，作品管理页暂未检出；后台每 ${CONFIRM_INTERVAL_MS / 1000} 秒继续确认，${CONFIRM_TIMEOUT_MS / 60_000} 分钟内没等到就转人工`)
+        }
+      } else {
+        notes.push('标题与正文已填入头条编辑器，请在浏览器窗口里点「预览并发布」完成发布')
+      }
       notes.push(coverNote)
       if (img.uploaded > 0) notes.push(`正文 ${img.uploaded} 张本机配图已上传到头条并插回原位置`)
       if (img.failed > 0) {
