@@ -19,6 +19,7 @@ import {
 } from './domain.ts'
 import type { MediaConfig } from './config.ts'
 import { gatePlanRun } from './plan-policy.ts'
+import { countSuccessIn, todayRange } from './publish-count.ts'
 import {
   buildArticlePrompts,
   buildDispatchPrompts,
@@ -298,20 +299,11 @@ function periodStart(period: 'week' | 'month', now = new Date()): { from: number
  * 本期该账号成功发布篇数。
  * 只数 publish 表里 state='success' 且 publishedAt 落在周期内的**真实记录**——
  * 半自动待确认 / 降级人工（publishedAt 为 null）一律不计，也不按计划数推算。
+ * 口径与 `sentToday` 共用 `countSuccessIn`，避免两处各算一套。
  */
 function publishedInPeriod(domain: MediaDomain, accountId: string, period: 'week' | 'month'): number {
   const { from, to } = periodStart(period)
-  let n = 0
-  for (const [, p] of domain.table('publish').entries()) {
-    if (
-      p.accountId === accountId &&
-      p.state === 'success' &&
-      p.publishedAt !== null &&
-      p.publishedAt >= from &&
-      p.publishedAt < to
-    ) n++
-  }
-  return n
+  return countSuccessIn(publishRows(domain), accountId, from, to)
 }
 
 /**
@@ -487,21 +479,29 @@ function normalizeCadence(
   return { period, target, slots }
 }
 
-/** 读 global 数值（不存在=0）。 */
-function globalNumber(domain: MediaDomain, key: string): number {
-  const v = (domain.global.get() as Record<string, unknown>)[key]
-  return typeof v === 'number' ? v : 0
+/** publish 表全部记录（计数与统计的唯一事实源）。 */
+function publishRows(domain: MediaDomain): { accountId: string; state: string; publishedAt: number | null }[] {
+  return [...domain.table('publish').entries()].map(([, v]) => ({
+    accountId: v.accountId,
+    state: v.state,
+    publishedAt: v.publishedAt ?? null,
+  }))
 }
 
 /**
- * 账号今日已发数（成功发布计数）。
+ * 账号今日已发数。
+ *
+ * **按 publish 表真实记录数算**，不再读 `publish:counter:*` 那种旁路计数器：
+ * 计数器有三处写入（自动发布成功 / 后台确认升级 / 人工回填链接），而回填不幂等，
+ * 同一篇被多点几次就会涨几次 —— 用户因此看到「今日已发 4 篇，实际只发了 1 篇」。
  *
  * 注意语义：`dailyLimit` 是**我们自设的风控**，不是平台配额——头条/公众号本身
  * 没有「一天几篇」的限制。所以这个数只回答「我们自己今天放行了几篇」，
  * 不代表平台允许发几篇。UI 上别把它写成「剩余可发」，那是虚假承诺。
  */
 function sentToday(domain: MediaDomain, accountId: string): number {
-  return globalNumber(domain, `publish:counter:${accountId}:${todayKey()}`)
+  const { from, to } = todayRange()
+  return countSuccessIn(publishRows(domain), accountId, from, to)
 }
 
 /**
@@ -710,9 +710,7 @@ export async function runPlanCore(
 
     if (outcome.state === 'success') {
       const publishId = await recordPublish({ state: 'success', url: outcome.url, note: outcome.note })
-      // 配额计数
-      const key = `publish:counter:${account.id}:${todayKey()}`
-      await domain.global.set({ ...domain.global.get(), [key]: sentToday(domain, account.id) + 1 })
+      // 不再单独记配额：sentToday 直接数 publish 记录，记一条就是一篇，不存在第二本账
       await domain.table('account').update(account.id, (current) => ({
         ...current, status: 'active', lastLoginCheckAt: Date.now(),
       }))
@@ -814,8 +812,7 @@ function startManualConfirm(
         error: undefined,
         note: hit.note,
       }))
-      const key = `publish:counter:${ctx.account.id}:${todayKey()}`
-      await domain.global.set({ ...domain.global.get(), [key]: sentToday(domain, ctx.account.id) + 1 })
+      // 升级成 success 就等于「今天多了一篇」——sentToday 按记录数算，不必再写计数器
       await domain.table('account').update(ctx.account.id, (current) => ({
         ...current, status: 'active', lastLoginCheckAt: Date.now(),
       }))
@@ -2949,8 +2946,14 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
       let publishId: string
       if (latest) {
         publishId = latest.id
+        // 幂等：已经成功过的记录只补/换链接，**不动发布时间**。否则同一篇被回填几次，
+        // 「哪天发的」就被刷成今天几次，统计跟着一起漂。
         await domain.table('publish').update(publishId, (current) => ({
-          ...current, state: 'success', url, publishedAt: Date.now(), error: undefined,
+          ...current,
+          state: 'success',
+          url,
+          publishedAt: current.publishedAt ?? Date.now(),
+          error: undefined,
         }))
       } else {
         publishId = newId('pub')
@@ -2959,8 +2962,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
           state: 'success', url, publishedAt: Date.now(),
         })
       }
-      const key = `publish:counter:${plan.accountId}:${todayKey()}`
-      await domain.global.set({ ...domain.global.get(), [key]: globalNumber(domain, key) + 1 })
+      // 这里**不再写配额计数器**：sentToday 直接数 publish 记录，重复回填不会凭空多出一篇
       await domain.table('plan').update(plan.id, (current) => ({ ...current, state: 'published' }))
       // 工作文件夹：人工回填同样视为发布成功，落盘平台版本
       const manualArticle = domain.table('article').get(plan.articleId)
