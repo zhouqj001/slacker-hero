@@ -408,16 +408,30 @@ const IMG_TOKEN_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g
 /* ── 全自动发布（config.publish.autoRelease，默认关）────────────────── */
 
 /**
- * 点编辑器里的「预览并发布」。
+ * 点完「预览并发布」后，头条常常再弹一层「发布设置 / 确认发布」抽屉，
+ * 不点这一下文章**不会真的发出去**（编辑器里只是草稿已保存）。
+ * 只在候选文案里挑，且显式排除「预览 / 取消 / 关闭」——这些点下去是反作用。
+ */
+const RELEASE_CONFIRM_TEXTS = ['确认发布', '确定发布', '立即发布', '确认并发布']
+
+/**
+ * 点编辑器里的「预览并发布」，必要时补点二次确认。
  *
  * 选择器先用 `button:has-text("预览并发布")` 取候选，但**必须再校验 innerText
  * 严格等于「预览并发布」**——同一条选择器在头条也能命中「预览」，误点后者只会弹预览，
  * 而「预览」本身也常被写成「预览并发布」的短文案，所以只认精确文字，不认模糊匹配。
+ *
+ * 2026-11-05 补强（此前从没被执行过）：由于封面闸门一直拦在前面，这段代码自 11-02
+ * 起没跑过一次，选择器是否命中、点完还有没有第二层确认，全是未知。现在：
+ *   - 候选扩大到 button / [role=button] / a 三种宿主，仍然只认精确文字；
+ *   - 点完轮询 12 秒，若弹出「确认发布」类按钮就补点（排除预览/取消/关闭）；
+ *   - 任一步失败都把页面按钮清单与截图落到 `<DSH_HOME>/media/cover-diag/`，
+ *     下次照着真实 DOM 改，不猜。
  * 任何一步不确定都返回 ok=false（调用方降级为人工，不静默重试）。
  */
 async function clickPreviewPublish(page: Page): Promise<{ ok: boolean; reason: string }> {
   if (await detectRisk(page)) return { ok: false, reason: '点击前检测到安全验证' }
-  const cands = page.locator('button:has-text("预览并发布")')
+  const cands = page.locator('button:has-text("预览并发布"), [role="button"]:has-text("预览并发布"), a:has-text("预览并发布")')
   const count = await cands.count().catch(() => 0)
   let target: Locator | null = null
   for (let i = 0; i < count; i++) {
@@ -426,17 +440,57 @@ async function clickPreviewPublish(page: Page): Promise<{ ok: boolean; reason: s
     const text = (await el.innerText().catch(() => '')).replace(/\s+/g, '')
     if (text === '预览并发布') { target = el; break }
   }
-  if (!target) return { ok: false, reason: '没找到文字严格等于「预览并发布」的按钮（可能改版），请在浏览器里手动点' }
+  if (!target) {
+    await dumpCoverDiag(page, 'release')
+    return { ok: false, reason: '没找到文字严格等于「预览并发布」的按钮（可能改版），请在浏览器里手动点' }
+  }
   console.info('[media/toutiao] 自动发布：点击「预览并发布」')
   try {
     await target.click({ timeout: 10_000 })
   } catch (err) {
+    await dumpCoverDiag(page, 'release')
     return { ok: false, reason: `点击「预览并发布」失败：${err instanceof Error ? err.message : String(err)}` }
   }
+  // 第二层：头条常弹「发布设置」抽屉，不点确认就只是存了草稿
+  const confirmed = await clickReleaseConfirmIfAny(page)
+  if (confirmed) console.info(`[media/toutiao] 自动发布：补点了二次确认「${confirmed}」`)
   // 等平台提交 + 页面状态收敛，再判一次风控
-  await page.waitForTimeout(8000)
+  await page.waitForTimeout(confirmed ? 6000 : 8000)
   if (await detectRisk(page)) return { ok: false, reason: '点击后出现安全验证' }
-  return { ok: true, reason: '已点击「预览并发布」' }
+  return { ok: true, reason: confirmed ? `已点击「预览并发布」并确认（${confirmed}）` : '已点击「预览并发布」' }
+}
+
+/**
+ * 点完「预览并发布」后若弹出确认层就补点一下，返回点到的文案（没弹层返回 null）。
+ *
+ * 只认 `RELEASE_CONFIRM_TEXTS` 里的精确文案，且排除预览/取消/关闭；
+ * 「发布设置」抽屉里那些「定时发布」「预览」之类一律不碰。
+ */
+async function clickReleaseConfirmIfAny(page: Page): Promise<string | null> {
+  const deadline = Date.now() + 12_000
+  while (Date.now() < deadline) {
+    const handle = await page.evaluateHandle((texts: string[]) => {
+      const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, '')
+      for (const el of Array.from(document.querySelectorAll('button, [role="button"], a'))) {
+        const t = norm((el as HTMLElement).innerText)
+        if (!texts.includes(t)) continue
+        if (/预览|取消|关闭|返回/.test(t)) continue
+        const r = (el as HTMLElement).getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) continue
+        if ((el as HTMLButtonElement).disabled === true) continue
+        return el
+      }
+      return null
+    }, RELEASE_CONFIRM_TEXTS).catch(() => null)
+    const el = handle ? handle.asElement() : null
+    if (el) {
+      const label = await el.evaluate((n: HTMLElement) => (n.innerText || '').replace(/\s+/g, '')).catch(() => '')
+      await el.click({ timeout: 8_000 }).catch(() => {})
+      return label || '确认'
+    }
+    await page.waitForTimeout(1000)
+  }
+  return null
 }
 
 /**
