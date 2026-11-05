@@ -27,6 +27,7 @@ import type { Locator, Page } from 'playwright-core'
 import { browserPool, restoreUserTab } from './browser.ts'
 import { mdToHtml } from './markdown.ts'
 import { probeLogin, waitForLogin, type LoginHooks } from './login.ts'
+import { coverReadyFor } from '../cover-mode.ts'
 import { PublishError, type AdapterOptions, type PublishAdapter, type PublishJob, type PublishOutcome, type AccountProfile, type AccountWork } from './types.ts'
 import { scrapeCount, parseCount } from './scrape.ts'
 import { numNear, pageText, parseNum, parseRegions, ratio, scrapeWorkCards } from './tt-parse.ts'
@@ -161,6 +162,14 @@ async function setCover(page: Page, filePath: string): Promise<{ ok: boolean; re
     return { ok: false, reason }
   }
   console.info(`[media/toutiao] 开始上传封面：${filePath}`)
+  // 0) 先前置判定：平台若已自己挑好封面（三图模式拿正文图凑齐是常态），就**不要**去点加号。
+  //    点开会弹封面弹层把界面搅乱，也大概率找不到上传控件（11-02 / 11-05 两轮都卡这里）。
+  const state = await coverState(page)
+  if (state.ready) {
+    const why = `封面已就绪（${state.modeLabel || '默认模式'}，${state.count} 张），沿用未覆盖`
+    console.info(`[media/toutiao] ${why}，跳过上传`)
+    return { ok: true, reason: why }
+  }
   // 1) 打开封面弹层（先记下现有图片，用差集认出刚传上去的那张）
   const add = page.locator(COVER_ADD_SEL).first()
   try {
@@ -181,6 +190,28 @@ async function setCover(page: Page, filePath: string): Promise<{ ok: boolean; re
       input = loc
       break
     } catch { /* 试下一个 */ }
+  }
+  if (!input) {
+    // 有的版本要先切到「本地上传」页签，file input 才挂进 DOM；页签文案里绝不含「发布」，安全
+    for (const tab of ['本地上传', '上传图片', '本地图片']) {
+      const t = page.locator(`text=${tab}`).first()
+      try {
+        if (await t.isVisible({ timeout: 1200 })) {
+          await t.click()
+          await page.waitForTimeout(800)
+          console.info(`[media/toutiao] 已切到封面弹层的「${tab}」页签，再找上传控件`)
+          break
+        }
+      } catch { /* 试下一个文案 */ }
+    }
+    for (const sel of COVER_FILE_SELS) {
+      const loc = page.locator(sel).first()
+      try {
+        await loc.waitFor({ state: 'attached', timeout: 2500 })
+        input = loc
+        break
+      } catch { /* 试下一个 */ }
+    }
   }
   if (!input) return fail('封面弹层里没找到上传控件，头条可能改版了，请手动上传封面')
   await input.setInputFiles(filePath)
@@ -222,6 +253,37 @@ async function setCover(page: Page, filePath: string): Promise<{ ok: boolean; re
 }
 
 /** 页面上所有「可见且够大」的图片地址：用于上传前后取差集，认准刚传上去的那张。 */
+/**
+ * 封面区当前状态：选中的模式（单图/三图/无封面）、已有封面图张数、是否已可用于发布。
+ *
+ * 为什么需要它：头条编辑器会**自己**从正文图里挑封面（常见是默认「三图」模式，
+ * 正文传了 3 张图就自动凑齐 3 张封面）。此时封面早已就绪，根本不需要再上传——
+ * 旧实现只会去点加号上传，传不上去就判「封面未就绪」，进而**放弃整个自动发布**，
+ * 文章于是卡在「等你手动点」上，人不在跟前就发不出去。
+ */
+async function coverState(page: Page): Promise<{ modeLabel: string; count: number; ready: boolean }> {
+  const r = await page.evaluate(() => {
+    const root = document.querySelector('.article-cover')
+    let modeLabel = ''
+    const group = root?.querySelector('.article-cover-radio-group')
+    if (group) {
+      for (const label of Array.from(group.querySelectorAll('label'))) {
+        if (label.querySelector('.byte-radio-inner.checked')) {
+          modeLabel = (label.textContent || '').trim()
+          break
+        }
+      }
+    }
+    const imgs = Array.from(document.querySelectorAll('.article-cover-images img, .article-cover-images-wrap img'))
+      .map(i => (i as HTMLImageElement).src)
+      .filter(src => /^https?:\/\//.test(src))
+    return { modeLabel, count: imgs.length }
+  }).catch(() => ({ modeLabel: '', count: 0 }))
+
+  // 三图模式必须凑满 3 张才算就绪；单图 1 张即可；「无封面」永远不算就绪
+  return { ...r, ready: coverReadyFor(r.modeLabel, r.count) }
+}
+
 async function coverImgSrcs(page: Page): Promise<string[]> {
   return page.evaluate(() => [...document.querySelectorAll('img')]
     .filter(i => {
@@ -879,12 +941,20 @@ export const toutiaoAdapter: PublishAdapter = {
       if (job.coverPath) {
         const cover = await setCover(page, job.coverPath)
         coverOk = cover.ok
-        coverNote = cover.ok
-          ? '封面已由程序上传进编辑器「展示封面」'
-          : `封面自动上传没成功（${cover.reason}）`
+        coverNote = cover.ok ? `封面：${cover.reason}` : `封面自动上传没成功（${cover.reason}）`
       } else {
         coverNote = `没有可用的本机封面文件（${job.coverMissingReason ?? '素材目录里没找到封面'}），需在编辑器里手动选一张`
         console.warn(`[media/toutiao] 跳过封面上传：${coverNote}`)
+      }
+      // 上传失败不等于没有封面：平台可能稍后才把正文图补进封面区（异步渲染）。
+      // 这里再探一次，避免因为一次上传失败把整篇的自动发布都放弃掉。
+      if (!coverOk) {
+        const later = await coverState(page)
+        if (later.ready) {
+          coverOk = true
+          coverNote = `封面：编辑器已有 ${later.count} 张（${later.modeLabel || '默认模式'}），沿用未覆盖`
+          console.info(`[media/toutiao] 二次探测：${coverNote}`)
+        }
       }
 
       // 6) 等自动保存（编辑器上没有保存按钮）。保存状态只作**证据**记进说明，不当门槛：

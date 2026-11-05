@@ -505,7 +505,7 @@ packages:
     resolution: {integrity: sha512-n12NohV3mrUyUL2o93IgG/ifeW9FTyeJn3zDxkhwa8MJ9Fxg3HQMlA3RiGmD/3UnJvheztkjjQAjA2T4LmUcpw==}
 
   '@slacker/media@file:deps/slacker-media-0.1.0.tgz':
-    resolution: {integrity: sha512-orN2//jA+mG0zDDsWJAbhBbGnG3klHmyrBPQPyrgV4RBAEvoPlVKW4+5NCyuWdQ4ydjP7UzTwGIAgV/DynCWdA==, tarball: file:deps/slacker-media-0.1.0.tgz}
+    resolution: {integrity: sha512-wewMxKrioREsuEGedu/4tXQxoq/WZphCta9TtDqsSUB3Z03kPPQnZ5eoxg4930x8hizh8Xcdaomh4gYf6qjmwg==, tarball: file:deps/slacker-media-0.1.0.tgz}
     version: 0.1.0
 
   '@slacker/novel@file:deps/slacker-novel-0.1.0.tgz':
@@ -517,7 +517,7 @@ packages:
     version: 0.3.0
 
   '@slacker/writer@file:deps/slacker-writer-0.1.0.tgz':
-    resolution: {integrity: sha512-fC8c8fvwpk51nXCE0pfFNcAv1TC/oN1t/sCd0fVozmuSFqY+qbMUwKgJZNh7sWk36Mp9nC7pg09qjWumUeWa3A==, tarball: file:deps/slacker-writer-0.1.0.tgz}
+    resolution: {integrity: sha512-nndyGI8jjeVswc/HMc+Ob1xIGgdKpbd4BbQyw7TKpCmJVDrfSw+3/HQ33V82aCvojOFbJ1MaPpW9FponTwleEw==, tarball: file:deps/slacker-writer-0.1.0.tgz}
     version: 0.1.0
 
   '@standard-schema/spec@1.1.0':
