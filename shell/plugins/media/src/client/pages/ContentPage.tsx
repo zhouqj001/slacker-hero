@@ -24,6 +24,14 @@ function fromLocalInput(v: string): number | undefined {
   return Number.isFinite(ts) ? ts : undefined
 }
 
+/** 同一「日期 + 时:分」视为同一时段（与后端 slotKeyOf 同口径）。 */
+function sameMinute(a: number, b: number): boolean {
+  const x = new Date(a)
+  const y = new Date(b)
+  return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() &&
+    x.getDate() === y.getDate() && x.getHours() === y.getHours() && x.getMinutes() === y.getMinutes()
+}
+
 /** 逗号/顿号/空格分隔的一行文本 → 去空串数组（空数组 = 清空）。 */
 function splitList(v: string): string[] {
   return v.split(/[、,，\s]+/).map(x => x.trim()).filter(x => x !== '')
@@ -559,6 +567,13 @@ export function ContentPage(props: {
     const at = fromLocalInput(newSlot.at)
     if (at === undefined) {
       onError('时间格式不对，请重新选择')
+      return
+    }
+    // 同一账号同一分钟两条计划 = 到点同时发两篇，平台侧会被判重复发布。先拦住。
+    const clash = [...rows.flatMap(r => r.plans), ...slots]
+      .find(p => p.accountId === acct.id && sameMinute(p.scheduledAt, at))
+    if (clash !== undefined) {
+      onError(`${fmtPlanWhen(at)} 这个时段已经有计划了（${clash.articleId === null ? '空档' : '有稿'}），换个时间，或直接去那一行上操作`)
       return
     }
     setPlanBusyId('new-slot')
