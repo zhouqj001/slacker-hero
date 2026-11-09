@@ -1027,6 +1027,9 @@
 .adGrid { display: flex; flex-wrap: wrap; gap: 10px; }
 .adField { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .adLbl { font-size: 11.5px; color: var(--ms-text3); }
+/* .adField 的 flex:1 1 200px 是给 .adGrid 横排用的；直接放进纵向 .pdBody 时
+   flex-basis 会变成「高度 200px 且继续撑开」，弹窗里就出现一大块空白。 */
+.pdBody > .adField { flex: 0 0 auto; }
 
 /* ---------- 行 / 列表 ---------- */
 
@@ -1536,7 +1539,7 @@
 .calGrid {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
-  grid-auto-rows: minmax(96px, auto);
+  grid-auto-rows: minmax(112px, auto);
   gap: 8px;
 }
 .calCell {
@@ -1585,7 +1588,7 @@
 }
 .planItem {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   font-size: 11px;
   line-height: 1.35;
@@ -1603,7 +1606,18 @@
 .calStBad { background: var(--ms-danger); }
 .calStIdle { background: var(--ms-text4); }
 .planTime { font-size: 9.5px; color: var(--ms-text3); flex-shrink: 0; margin-left: auto; }
-.planT { font-size: 11px; color: var(--ms-text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 标题换到整行、允许两行：原来和时间挤一行，7 列下只剩 3 个字（「电脑…」），月历根本读不出是哪篇 */
+.planBody { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.planT {
+  font-size: 11px; color: var(--ms-text);
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.planMeta { font-size: 9.5px; color: var(--ms-text3); }
 .calMore { font-size: 10px; color: var(--ms-text3); padding: 0 2px; }
 
 /* ---------- 发布节奏：账号视角与泳道（灰阶分层，不加边框） ---------- */
@@ -2206,3 +2220,14 @@
   .srcRow, .inlineFields { flex-wrap: wrap; }
   .srcRow .input:first-child { flex: 1 1 100%; }
 }
+
+/* 主操作按钮：空档期那行只留一个，其余是次要动作 */
+.chipBtnPrimary {
+  background: var(--ms-accent) !important;
+  color: #fff !important;
+  border-color: transparent !important;
+}
+.chipBtnPrimary:hover:not(:disabled) { filter: brightness(1.06); }
+.chipBtnPrimary:disabled { opacity: .5; }
+/* 账号卡上的「空档」数：和普通灰字区分开，提醒它是没稿的 */
+.periodEmpty { color: var(--ms-warn); }

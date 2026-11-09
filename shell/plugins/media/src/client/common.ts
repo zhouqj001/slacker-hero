@@ -156,6 +156,8 @@ export interface Account {
   periodPublished?: number
   /** 本期已排但未发布的计划数（planned/pending-review/approved/publishing）。 */
   periodPlanned?: number
+  /** 上面这些计划里**已绑定文章**的条数；periodPlanned − 它 = 空档期条数。 */
+  periodPlannedFilled?: number
   /** 上面这些计划的 scheduledAt（用于避开已被占用的时段）。 */
   periodPlannedAt?: number[]
 }

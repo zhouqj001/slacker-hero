@@ -310,23 +310,31 @@ function publishedInPeriod(domain: MediaDomain, accountId: string, period: 'week
  * 本期「已排但未发布」的计划：发布目标的排期推算要用。
  * 只算真正会占位的状态（planned / pending-review / approved / publishing）——
  * 已发布（已计入 publishedInPeriod）、失败/降级/跳过的都不占额度，避免重复扣减。
+ *
+ * `periodPlannedFilled` 是其中**已绑定文章**的条数。
+ * 必须和 periodPlanned 分开报：只占时段、没有文章的「空档期」在拓扑上算排期，
+ * 但实际上发不出去——UI 上把 6 个空档说成「已排 6 篇」是在骗人。
  */
 function plannedInPeriod(
   domain: MediaDomain,
   accountId: string,
   period: 'week' | 'month',
-): { periodPlanned: number; periodPlannedAt: number[] } {
+): { periodPlanned: number; periodPlannedAt: number[]; periodPlannedFilled: number } {
   const { from, to } = periodStart(period)
   const at: number[] = []
+  let filled = 0
   for (const [, p] of domain.table('plan').entries()) {
     if (p.accountId !== accountId) continue
     if (
       p.state !== 'planned' && p.state !== 'pending-review' &&
       p.state !== 'approved' && p.state !== 'publishing'
     ) continue
-    if (p.scheduledAt >= from && p.scheduledAt < to) at.push(p.scheduledAt)
+    if (p.scheduledAt >= from && p.scheduledAt < to) {
+      at.push(p.scheduledAt)
+      if (p.articleId !== null) filled++
+    }
   }
-  return { periodPlanned: at.length, periodPlannedAt: at }
+  return { periodPlanned: at.length, periodPlannedAt: at, periodPlannedFilled: filled }
 }
 
 /** 偏好时段格式（HH:mm，24 小时制）。 */

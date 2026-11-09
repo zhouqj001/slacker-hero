@@ -4,8 +4,8 @@
  */
 import { useCallback, useState, type ReactNode } from 'react'
 import { ACCOUNT_STATUS_LABEL, PLATFORM_LABEL, PLATFORM_IDS, apiGet, apiPost, fmtSlot, planSlots, s, type Account, type AccountWork } from '../common.ts'
+import { splitPlanned } from '../../plan-stats.ts'
 import { NlChatView, NlField, useNlChat } from '../NlChat.tsx'
-import { PlanChat } from '../PlanChat.tsx'
 
 /** /account/login/stream 的 SSE 帧。 */
 type LoginFrame =
@@ -70,11 +70,6 @@ function fmtMoney(v: number | undefined): string {
   return v === undefined ? '—' : `${v.toFixed(2)} 元`
 }
 
-/** 逗号/顿号/空格分隔的一行文本 → 去空串数组（结果为空数组 = 保存时表示清空）。 */
-function splitList(v: string): string[] {
-  return v.split(/[、,，\s]+/).map(x => x.trim()).filter(x => x !== '')
-}
-
 /**
  * 卡内指标：键值直排（灰阶，无卡片边框、无分隔线），压低视觉噪音。
  * 一个数值一句话，不再用 4 个并排的数字卡堆在账号卡里。
@@ -113,7 +108,8 @@ function PeriodPlan(props: {
     )
   }
   const pub = a.periodPublished ?? 0
-  const planned = a.periodPlanned ?? 0
+  // 已排里有多少条真有稿：只占时段的空档发不出去，必须分开报，否则「已排 6」会被读成「6 篇就绪」
+  const { filled, empty } = splitPlanned(a.periodPlanned ?? 0, a.periodPlannedFilled ?? 0)
   const sp = planSlots(a.cadence, pub, a.periodPlannedAt ?? [])
   const pct = a.cadence.target > 0 ? Math.min(100, (pub / a.cadence.target) * 100) : 0
   const noSlots = a.cadence.slots.length === 0
@@ -127,7 +123,11 @@ function PeriodPlan(props: {
             <div className={s.goalFill} style={{ width: `${pct}%` }} />
           </div>
         )}
-        <span className={s.tiny}>待排 <b>{sp.needed}</b> · 已排 {planned}</span>
+        <span className={s.tiny}>
+          有稿 <b>{filled}</b>
+          {empty > 0 && <> · 空档 <b className={s.periodEmpty}>{empty}</b></>}
+          {sp.needed > 0 && <> · 缺时段 <b>{sp.needed}</b></>}
+        </span>
         <div className={s.grow} />
         {sp.needed > 0 && !noSlots && (
           <button className={s.chipBtn} type="button" disabled={props.busy} onClick={props.onGenerate}>
@@ -137,9 +137,10 @@ function PeriodPlan(props: {
       </div>
       <div className={s.tiny}>
         {noSlots
-          ? '没设偏好时段，排不出候选档期（到「发布规划」里补）'
+          ? '没设偏好时段，排不出候选档期（到「发布节奏」里补）'
           : `偏好时段 ${a.cadence.slots.join(' · ')}`}
         {!noSlots && sp.capacity < sp.needed && ` · 本期剩余时段仅 ${sp.capacity} 个`}
+        {empty > 0 && ` · ${empty} 个空档期还没排文章，到「发布节奏」点「排这篇」`}
       </div>
       {sp.slots.length > 0 && (
         <div className={s.slotChips}>
@@ -217,8 +218,10 @@ export function AccountsPage(props: {
   accounts: Account[]
   reloadAccounts: () => Promise<void>
   onError: (msg: string) => void
+  /** 跳到「发布节奏」并选中该账号：规划主场只有一处，账号页不再重复一套表单。 */
+  onOpenRhythm: (accountId: string) => void
 }): JSX.Element {
-  const { accounts, reloadAccounts, onError } = props
+  const { accounts, reloadAccounts, onError, onOpenRhythm } = props
   const [adding, setAdding] = useState(false)
   const [login, setLogin] = useState<string | null>(null)
   const [loginStage, setLoginStage] = useState<{ stage: string; message: string } | null>(null)
@@ -228,23 +231,15 @@ export function AccountsPage(props: {
   const [collectNote, setCollectNote] = useState<string | null>(null)
   const [openWorks, setOpenWorks] = useState<string | null>(null)
   const [works, setWorks] = useState<AccountWork[]>([])
-  // 发布目标规划：单值展开（与「作品明细」同款，不弹窗）
-  const [planning, setPlanning] = useState<string | null>(null)
-  const [draftPeriod, setDraftPeriod] = useState<'week' | 'month'>('week')
-  const [draftTarget, setDraftTarget] = useState('')
-  const [draftSlots, setDraftSlots] = useState('')
-  const [draftPillars, setDraftPillars] = useState('')
+  // 发布目标规划已收进「内容管理 → 发布节奏」：这里只保留一个跳转入口与档期生成
   /** 正在物化待排档期的账号（null = 没有在生成）。 */
   const [slotBusy, setSlotBusy] = useState<string | null>(null)
   /** 待排档期生成结果（按账号记，生成后留在卡片上供回溯）。 */
   const [slotNote, setSlotNote] = useState<{ id: string; text: string } | null>(null)
-  /** 「发布规划」面板内当前子页：表单设定 / 对话排期（合并入口，卡片上只留一个按钮）。 */
-  const [planTab, setPlanTab] = useState<'form' | 'chat'>('form')
   /** 展开「更多」操作行（检测登录态 / 重新登录 / 作品明细 / 数据详情 / 删除）。 */
   const [moreOpen, setMoreOpen] = useState<string | null>(null)
   /** 展开采集到的平台详情（粉丝地域、平台 ID、信用分等）。 */
   const [detailOpen, setDetailOpen] = useState<string | null>(null)
-  const [savingPlan, setSavingPlan] = useState(false)
   const chat = useNlChat<AccountFields>('account')
 
   /**
@@ -301,57 +296,8 @@ export function AccountsPage(props: {
   }, [onError, openWorks])
 
   /**
-   * 打开/收起某账号的「发布规划」面板（展开时把当前值带进草稿；再点一次收起）。
-   * 面板内用子页签分开「目标与时段」和「对话排期」，卡片上只保留一个入口。
-   */
-  const togglePlan = useCallback((a: Account): void => {
-    if (planning === a.id) {
-      setPlanning(null)
-      return
-    }
-    onError('')
-    setPlanning(a.id)
-    setPlanTab('form')
-    setDraftPeriod(a.cadence?.period ?? 'week')
-    setDraftTarget(a.cadence ? String(a.cadence.target) : '')
-    setDraftSlots((a.cadence?.slots ?? []).join('、'))
-    setDraftPillars((a.pillars ?? []).join('、'))
-  }, [onError, planning])
-
-  /**
-   * 保存发布目标与内容方向。
-   * 目标留空 → cadence: null（取消周期目标）；时段/方向留空 → `[]`（清空）。
-   */
-  const savePlan = useCallback(async (a: Account): Promise<void> => {
-    onError('')
-    const raw = draftTarget.trim()
-    const target = raw === '' ? null : Number(raw)
-    if (target !== null && (!Number.isInteger(target) || target < 0)) {
-      onError('目标篇数需为不小于 0 的整数')
-      return
-    }
-    setSavingPlan(true)
-    try {
-      await apiPost('/api/media/account/save', {
-        id: a.id,
-        platform: a.platform,
-        displayName: a.displayName,
-        dailyLimit: a.dailyLimit,
-        cadence: target === null ? null : { period: draftPeriod, target, slots: splitList(draftSlots) },
-        pillars: splitList(draftPillars),
-      })
-      setPlanning(null)
-      await reloadAccounts()
-    } catch (e) {
-      onError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setSavingPlan(false)
-    }
-  }, [draftPeriod, draftTarget, draftSlots, draftPillars, onError, reloadAccounts])
-
-  /**
    * 把本期还差的发布档期物化成真实的「待排」计划记录（幂等：重复点只补差额）。
-   * 只占时段、不替用户挑文章；生成后到「内容管理 → 发布节奏」给每条选文章。
+   * 只占时段、不替用户挑文章；生成后到「发布节奏」点每条上的「排这篇」。
    */
   const genSlots = useCallback(async (a: Account): Promise<void> => {
     onError('')
@@ -362,7 +308,7 @@ export function AccountsPage(props: {
       const parts: string[] = []
       parts.push(res.created === 0 ? '本期已排满，没有需要补的档期' : `已生成 ${res.created} 条待排档期`)
       if (res.shortfall > 0) parts.push(`剩余时段只够 ${res.created} 个，还差 ${res.shortfall} 个（可加偏好时段或调低目标）`)
-      if (res.created > 0) parts.push('到「内容管理 → 发布节奏」点每条的「选文章」填成正式计划')
+      if (res.created > 0) parts.push('到「发布节奏」点每条的「排这篇」把文章排进去')
       setSlotNote({ id: a.id, text: parts.join('；') })
       await reloadAccounts()
     } catch (e) {
@@ -595,7 +541,7 @@ export function AccountsPage(props: {
               busy={slotBusy === a.id}
               note={slotNote?.id === a.id ? slotNote.text : undefined}
               onGenerate={() => { void genSlots(a) }}
-              onSetup={() => togglePlan(a)}
+              onSetup={() => onOpenRhythm(a.id)}
             />
 
             {a.pillars && a.pillars.length > 0 && (
@@ -630,10 +576,10 @@ export function AccountsPage(props: {
                 </button>
               )}
               <button
-                className={`${s.chipBtn} ${planning === a.id ? s.chipBtnOn : ''}`}
+                className={s.chipBtn}
                 type="button"
-                title="设定发布目标与偏好时段，或用一句话让大模型排整期档期"
-                onClick={() => togglePlan(a)}
+                title="到「发布节奏」设目标与时段、看本期档期、往空档里排文章"
+                onClick={() => onOpenRhythm(a.id)}
               >
                 发布规划
               </button>
@@ -681,94 +627,6 @@ export function AccountsPage(props: {
             )}
 
             {detailOpen === a.id && a.profile && <AccountProfilePanel a={a} />}
-            {planning === a.id && (
-              <div className={s.planEdit}>
-                <div className={s.tabs}>
-                  <button
-                    className={`${s.tab} ${planTab === 'form' ? s.tabActive : ''}`}
-                    type="button"
-                    onClick={() => setPlanTab('form')}
-                  >
-                    目标与时段
-                  </button>
-                  <button
-                    className={`${s.tab} ${planTab === 'chat' ? s.tabActive : ''}`}
-                    type="button"
-                    onClick={() => setPlanTab('chat')}
-                  >
-                    对话排期
-                  </button>
-                </div>
-                {planTab === 'form' ? (
-                  <>
-                    <div className={s.planEditRow}>
-                      <span className={s.planEditLbl}>周期</span>
-                      <select
-                        className={s.select}
-                        style={{ fontSize: 12 }}
-                        value={draftPeriod}
-                        onChange={e => setDraftPeriod(e.target.value === 'month' ? 'month' : 'week')}
-                      >
-                        <option value="week">每周</option>
-                        <option value="month">每月</option>
-                      </select>
-                      <span className={s.planEditLbl}>目标</span>
-                      <input
-                        className={s.input}
-                        style={{ fontSize: 12, width: 72 }}
-                        value={draftTarget}
-                        inputMode="numeric"
-                        placeholder="5"
-                        onChange={e => setDraftTarget(e.target.value)}
-                      />
-                      <span className={s.tiny}>篇</span>
-                    </div>
-                    <div className={s.planEditRow}>
-                      <span className={s.planEditLbl}>偏好时段</span>
-                      <input
-                        className={s.input}
-                        style={{ fontSize: 12, flex: 1, minWidth: 0 }}
-                        value={draftSlots}
-                        placeholder="09:00、20:30（逗号分隔，24 小时制）"
-                        onChange={e => setDraftSlots(e.target.value)}
-                      />
-                    </div>
-                    <div className={s.planEditRow}>
-                      <span className={s.planEditLbl}>内容方向</span>
-                      <input
-                        className={s.input}
-                        style={{ fontSize: 12, flex: 1, minWidth: 0 }}
-                        value={draftPillars}
-                        placeholder="AI 工具、效率方法（逗号分隔）"
-                        onChange={e => setDraftPillars(e.target.value)}
-                      />
-                    </div>
-                    <div className={s.planEditActs}>
-                      <div className={s.tiny}>目标留空 = 取消周期目标；时段/方向留空 = 清空。</div>
-                      <div className={s.grow} />
-                      <button
-                        className={s.chipBtn}
-                        type="button"
-                        disabled={savingPlan}
-                        onClick={() => setPlanning(null)}
-                      >
-                        取消
-                      </button>
-                      <button
-                        className={`${s.btn} ${s.btnPrimary}`}
-                        type="button"
-                        disabled={savingPlan}
-                        onClick={() => { void savePlan(a) }}
-                      >
-                        {savingPlan ? '保存中…' : '保存'}
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <PlanChat account={a} onApplied={reloadAccounts} />
-                )}
-              </div>
-            )}
             {openWorks === a.id && (
               <div className={s.acctWorks}>
                 {works.length === 0

@@ -93,6 +93,8 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
   const [page, setPage] = useState<Page>('workbench')
   const [contentTab, setContentTab] = useState<ContentTab>('articles')
   const [contentOpen, setContentOpen] = useState(false)
+  /** 从账号卡跳「发布节奏」时要预选的账号（换一次就自增 key，确保再点同账号也能刷新） */
+  const [focusAcct, setFocusAcct] = useState<string | null>(null)
 
   // toast（操作反馈，约 4s 自动消失）
   const [toast, setToast] = useState<string | null>(null)
@@ -819,6 +821,7 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
       type="button"
       onClick={() => {
         setPage(id)
+        setFocusAcct(null)
         if (id === 'content') setContentOpen(true)
       }}
     >
@@ -849,7 +852,7 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
                 key={sub.id}
                 className={page === 'content' && contentTab === sub.id ? `${s.subItem} ${s.subItemActive}` : s.subItem}
                 type="button"
-                onClick={() => { setPage('content'); setContentTab(sub.id) }}
+                onClick={() => { setPage('content'); setFocusAcct(null); setContentTab(sub.id) }}
               >
                 {sub.label}
               </button>
@@ -1111,14 +1114,21 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
                   accounts={accounts}
                   reloadAccounts={loadAccounts}
                   onError={showError}
+                  onOpenRhythm={accountId => {
+                    setFocusAcct(accountId)
+                    setContentTab('rhythm')
+                    setPage('content')
+                  }}
                 />
               )}
 
               {page === 'content' && (
                 <ContentPage
-                  key={contentTab}
+                  key={`${contentTab}:${focusAcct ?? ''}`}
                   accounts={accounts}
                   initialTab={contentTab}
+                  focusAccountId={focusAcct ?? undefined}
+                  reloadAccounts={loadAccounts}
                   onEdit={a => { actions.onEdit(a) }}
                   onRegenerate={async a => { actions.onRegenerate(a) }}
                   onWrite={async (a, accountId) => { await runGenerate(a.id, a.title, undefined, undefined, accountId) }}

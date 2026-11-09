@@ -8,6 +8,7 @@ import {
   type Account, type Article, type Plan, type PublishRecord, type Review, type SlotPlan,
 } from '../common.ts'
 import { mdToHtml } from '../../platforms/markdown.ts'
+import { planStats } from '../../plan-stats.ts'
 import { PlanChat } from '../PlanChat.tsx'
 
 /** 计划时段 → `<input type="datetime-local">` 的值（本地时区，分钟精度）。 */
@@ -21,6 +22,11 @@ function toLocalInput(ts: number): string {
 function fromLocalInput(v: string): number | undefined {
   const ts = new Date(v).getTime()
   return Number.isFinite(ts) ? ts : undefined
+}
+
+/** 逗号/顿号/空格分隔的一行文本 → 去空串数组（空数组 = 清空）。 */
+function splitList(v: string): string[] {
+  return v.split(/[、,，\s]+/).map(x => x.trim()).filter(x => x !== '')
 }
 
 /** /api/media/content 行（与 host api.ts 对齐）。 */
@@ -166,13 +172,17 @@ function nextSlotAt(slots: string[] | undefined): number | undefined {
 export function ContentPage(props: {
   accounts: Account[]
   initialTab: ContentTab
+  /** 从账号卡跳过来时要预选的账号（只影响「发布节奏」的视角，不动数据）。 */
+  focusAccountId?: string
+  /** 保存排期设置后刷新账号列表（目标/时段挂在账号上）。 */
+  reloadAccounts: () => Promise<void>
   onEdit: (article: Article) => void
   onRegenerate: (article: Article) => Promise<void>
   /** 按选题让 AI 写一篇新文章（SSE 进度卡由面板上层展示）；accountId 决定写作人设与内容方向。 */
   onWrite: (article: Article, accountId: string) => Promise<void>
   onError: (msg: string) => void
 }): JSX.Element {
-  const { accounts, initialTab, onEdit, onRegenerate, onWrite, onError } = props
+  const { accounts, initialTab, focusAccountId, reloadAccounts, onEdit, onRegenerate, onWrite, onError } = props
   const [tab, setTab] = useState<ContentTab>(initialTab)
   const [rows, setRows] = useState<ContentRow[]>([])
   /** 待排档期（articleId=null 的计划）：不属于任何文章，只出现在发布节奏的月历/账号泳道。 */
@@ -330,8 +340,10 @@ export function ContentPage(props: {
   /** 新建计划选的账号。 */
   const [newPlanAcct, setNewPlanAcct] = useState('')
   const [planBusyId, setPlanBusyId] = useState<string | null>(null)
-  /** 正在给哪条待排档期选文章（null = 未打开选择器）。 */
+  /** 正在给哪条待排档期排文章（null = 未打开选择器）。 */
   const [fillPlan, setFillPlan] = useState<Plan | null>(null)
+  /** 「排这篇」弹窗里的选题草稿（可留空，留空就只能选已有文章）。 */
+  const [fillTopic, setFillTopic] = useState('')
   /** 待排档期生成结果提示（按账号记，生成后留在泳道头上供回溯）。 */
   const [slotNote, setSlotNote] = useState<{ id: string; text: string } | null>(null)
   const fillDlgRef = useRef<HTMLDialogElement | null>(null)
@@ -385,6 +397,12 @@ export function ContentPage(props: {
 
   const onFillDialogClick = useCallback((e: React.MouseEvent<HTMLDialogElement>) => {
     if (e.target === e.currentTarget) setFillPlan(null)
+  }, [])
+
+  /** 打开「排这篇」：把档期上已有的选题带进草稿。 */
+  const openFill = useCallback((plan: Plan) => {
+    setFillPlan(plan)
+    setFillTopic(plan.topic ?? '')
   }, [])
 
   /** 换账号：platform 必须跟着账号走（plan.platform 决定用哪个平台适配器）。 */
@@ -469,7 +487,7 @@ export function ContentPage(props: {
       const shortfall = res.shortfall > 0 ? `；本期剩余时段只够 ${res.created} 个，还差 ${res.shortfall} 个（可加偏好时段或调低目标）` : ''
       setSlotNote(res.created === 0
         ? { id: accountId, text: '本期已排满，没有需要补的档期' }
-        : { id: accountId, text: `已生成 ${res.created} 条待排档期，点每条的「选文章」把它填成正式计划${shortfall}` })
+        : { id: accountId, text: `已生成 ${res.created} 条空档期，点每条上的「排这篇」把文章排进去${shortfall}` })
       await load()
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e))
@@ -478,12 +496,178 @@ export function ContentPage(props: {
     }
   }, [load, onError])
 
-  /** 给待排档期选一篇文章：填上后它才是一条真正要发的计划（状态按审核总闸重算）。 */
-  const assignArticle = useCallback(async (plan: Plan, articleId: string) => {
+  // ---------------------------------------------------------- 手动加一条档期
+  // 「生成待排」只能按目标补差额、且只排未来时段；今天已经过去的时刻（比如 11-09 20:00）
+  // 一条都排不进去。人想在哪天几点加一条，就该能加——这里给的就是这个入口。
+  const [newSlot, setNewSlot] = useState<{ acctId: string; at: string; topic: string } | null>(null)
+  const newSlotDlgRef = useRef<HTMLDialogElement | null>(null)
+
+  useEffect(() => {
+    const d = newSlotDlgRef.current
+    if (d === null) return
+    if (newSlot !== null && !d.open) d.showModal()
+    else if (newSlot === null && d.open) d.close()
+  }, [newSlot])
+
+  useEffect(() => {
+    const d = newSlotDlgRef.current
+    if (d === null) return
+    const onClose = () => setNewSlot(null)
+    d.addEventListener('close', onClose)
+    return () => d.removeEventListener('close', onClose)
+  }, [])
+
+  const onNewSlotDialogClick = useCallback((e: React.MouseEvent<HTMLDialogElement>) => {
+    if (e.target === e.currentTarget) setNewSlot(null)
+  }, [])
+
+  /**
+   * 打开「加一条」：给了日期就用那天 + 该账号第一个偏好时段；
+   * 没给就按偏好时段找下一个还没到的时刻（都没到就明天）。
+   */
+  const openNewSlot = useCallback((acctId: string, day?: Date) => {
+    // 兜底顺序先看「设了周期目标」的账号：那才是真在排期的人，随机挑到没目标的号只会让人再改一次
+    const acct = accounts.find(a => a.id === acctId)
+      ?? accounts.find(a => a.cadence !== undefined)
+      ?? accounts.find(a => a.status === 'active')
+      ?? accounts[0]
+    if (acct === undefined) {
+      onError('还没有账号：先到「账号管理」接入一个账号，再排期。')
+      return
+    }
+    const slots = acct.cadence?.slots ?? []
+    let ts: number
+    if (day !== undefined) {
+      const [h, m] = (slots[0] ?? '20:00').split(':').map(Number)
+      ts = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h || 0, m || 0).getTime()
+    } else {
+      // 没设偏好时段时 nextSlotAt 返回 undefined：退回「今天 20:00」，让人自己改
+      const today8pm = new Date()
+      today8pm.setHours(20, 0, 0, 0)
+      ts = nextSlotAt(slots) ?? today8pm.getTime()
+    }
+    setNewSlot({ acctId: acct.id, at: toLocalInput(ts), topic: '' })
+  }, [accounts, onError])
+
+  const saveNewSlot = useCallback(async () => {
+    if (newSlot === null) return
+    const acct = accounts.find(a => a.id === newSlot.acctId)
+    if (acct === undefined) {
+      onError('请选择一个有效账号')
+      return
+    }
+    const at = fromLocalInput(newSlot.at)
+    if (at === undefined) {
+      onError('时间格式不对，请重新选择')
+      return
+    }
+    setPlanBusyId('new-slot')
+    onError('')
+    try {
+      await apiPost('/api/media/plan/save', {
+        articleId: null,
+        platform: acct.platform,
+        accountId: acct.id,
+        scheduledAt: at,
+        topic: newSlot.topic.trim(),
+      })
+      setNewSlot(null)
+      await load()
+      setSlotNote({ id: acct.id, text: `已在 ${fmtPlanWhen(at)} 加了一条档期，点「排这篇」把文章排进去` })
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setPlanBusyId(null)
+    }
+  }, [newSlot, accounts, load, onError])
+
+  // ---------------------------------------------------------- 排期设置（目标 / 时段 / 内容方向）
+  // 只留在这一处：账号卡不再重复一套表单，否则「发布规划」两处同名不同用。
+  const [cadPlan, setCadPlan] = useState<{
+    acctId: string; period: 'week' | 'month'; target: string; slots: string; pillars: string
+  } | null>(null)
+  const cadDlgRef = useRef<HTMLDialogElement | null>(null)
+  const [cadSaving, setCadSaving] = useState(false)
+
+  useEffect(() => {
+    const d = cadDlgRef.current
+    if (d === null) return
+    if (cadPlan !== null && !d.open) d.showModal()
+    else if (cadPlan === null && d.open) d.close()
+  }, [cadPlan])
+
+  useEffect(() => {
+    const d = cadDlgRef.current
+    if (d === null) return
+    const onClose = () => setCadPlan(null)
+    d.addEventListener('close', onClose)
+    return () => d.removeEventListener('close', onClose)
+  }, [])
+
+  const onCadDialogClick = useCallback((e: React.MouseEvent<HTMLDialogElement>) => {
+    if (e.target === e.currentTarget) setCadPlan(null)
+  }, [])
+
+  const openCadence = useCallback((acctId: string) => {
+    const a = accounts.find(x => x.id === acctId)
+    if (a === undefined) return
+    setCadPlan({
+      acctId,
+      period: a.cadence?.period ?? 'week',
+      target: a.cadence === undefined ? '' : String(a.cadence.target),
+      slots: (a.cadence?.slots ?? []).join('、'),
+      pillars: (a.pillars ?? []).join('、'),
+    })
+  }, [accounts])
+
+  const saveCadence = useCallback(async () => {
+    if (cadPlan === null) return
+    const a = accounts.find(x => x.id === cadPlan.acctId)
+    if (a === undefined) return
+    const raw = cadPlan.target.trim()
+    const target = raw === '' ? null : Number(raw)
+    if (target !== null && (!Number.isInteger(target) || target < 0)) {
+      onError('目标篇数需为不小于 0 的整数')
+      return
+    }
+    const slots = splitList(cadPlan.slots)
+    const bad = slots.find(x => !/^([01]?\d|2[0-3]):[0-5]\d$/.test(x))
+    if (bad !== undefined) {
+      onError(`偏好时段「${bad}」不是合法的 HH:mm（例：20:00）`)
+      return
+    }
+    setCadSaving(true)
+    onError('')
+    try {
+      await apiPost('/api/media/account/save', {
+        id: a.id,
+        platform: a.platform,
+        displayName: a.displayName,
+        dailyLimit: a.dailyLimit,
+        cadence: target === null ? null : { period: cadPlan.period, target, slots },
+        pillars: splitList(cadPlan.pillars),
+      })
+      setCadPlan(null)
+      await reloadAccounts()
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setCadSaving(false)
+    }
+  }, [cadPlan, accounts, onError, reloadAccounts])
+
+  /** 给空档期排一篇文章：填上后它才是一条真正要发的计划（状态按审核总闸重算）。 */
+  const assignArticle = useCallback(async (plan: Plan, articleId: string, topic?: string) => {
     setPlanBusyId(plan.id)
     onError('')
     try {
-      await apiPost('/api/media/plan/save', { id: plan.id, articleId, platform: plan.platform })
+      await apiPost('/api/media/plan/save', {
+        id: plan.id,
+        articleId,
+        platform: plan.platform,
+        // 弹窗里刚填的选题一并存下：以后复盘能看出这条档期原本要写什么
+        ...(topic !== undefined ? { topic: topic.trim() } : {}),
+      })
       setFillPlan(null)
       await load()
     } catch (e) {
@@ -496,14 +680,14 @@ export function ContentPage(props: {
   /**
    * 按这条档期的选题让 AI 写一篇新文章：建空稿 → 填进档期（变正式计划）→ SSE 会话写作。
    * 与「派稿」同一条链路：人设/内容方向从档期账号带出；进度与结果在面板的生成卡里展示。
+   * 选题优先用调用方传进来的（「排这篇」弹窗里刚填的），没传才用档期上已有的。
    */
-  const aiWriteSlot = useCallback(async (plan: Plan) => {
-    const title = (plan.topic ?? '').trim()
+  const aiWriteSlot = useCallback(async (plan: Plan, titleOverride?: string) => {
+    const title = (titleOverride ?? plan.topic ?? '').trim()
     if (title === '') {
-      onError('这条档期还没定选题：先「改这条」补上选题，再让 AI 写。')
+      onError('这条档期还没定选题：在「排这篇」里填一句选题，或直接选一篇已有文章。')
       return
     }
-    if (!window.confirm(`让 AI 按选题《${title}》写一篇文章，并填进 ${fmtPlanWhen(plan.scheduledAt)} 这条档期？`)) return
     setPlanBusyId(plan.id)
     onError('')
     try {
@@ -759,9 +943,9 @@ export function ContentPage(props: {
   const calIsNow = cal.y === new Date().getFullYear() && cal.m === new Date().getMonth()
 
   /** 账号视角（''=全部）：只过滤「发布节奏」的展示，不改动任何计划数据。 */
-  const [calAcct, setCalAcct] = useState('')
-  /** 「发布节奏」两种看法：月历（按天）/ 按账号（泳道）。 */
-  const [rhythmView, setRhythmView] = useState<'cal' | 'acct'>('cal')
+  const [calAcct, setCalAcct] = useState(focusAccountId ?? '')
+  /** 「发布节奏」两种看法：月历（按天）/ 按账号（泳道）。从账号卡跳进来直接落到泳道。 */
+  const [rhythmView, setRhythmView] = useState<'cal' | 'acct'>(focusAccountId !== undefined ? 'acct' : 'cal')
 
   /** 账号视角过滤后的行：只供节奏视图派生（rows 本体不动，文章库/当日详情共用同一份过滤）。 */
   const calRows = useMemo(
@@ -812,16 +996,10 @@ export function ContentPage(props: {
 
   /** 选中查看的日;点格子「查看」,capsule 可关闭。 */
   const [selDate, setSelDate] = useState<Date | null>(null)
-  const monthTotals = useMemo(() => {
-    let done = 0, pending = 0, review = 0, problem = 0
-    for (const c of monthCells) for (const p of c.plans) {
-      if (p.state === 'published') done++
-      else if (p.state === 'approved' || p.state === 'publishing') pending++
-      else if (p.state === 'pending-review') review++
-      else if (p.state === 'failed' || p.state === 'degraded') problem++
-    }
-    return { done, pending, review, problem }
-  }, [monthCells])
+  const monthTotals = useMemo(
+    () => planStats(monthCells.flatMap(c => c.plans)),
+    [monthCells],
+  )
 
   /** 当日详情:capsule 里聚合该日计划的发布状态(带 article 引用,行点击可编辑；待排档期 article 为空)。 */
   const selDetail = useMemo(() => {
@@ -878,13 +1056,8 @@ export function ContentPage(props: {
     ids.sort((a, b) => (order.get(a) ?? Number.MAX_SAFE_INTEGER) - (order.get(b) ?? Number.MAX_SAFE_INTEGER))
     return ids.map((accountId) => {
       const plans = (lanes.get(accountId) ?? []).sort((a, b) => a.p.scheduledAt - b.p.scheduledAt)
-      const stat = { done: 0, pending: 0, review: 0, problem: 0 }
-      for (const { p } of plans) {
-        if (p.state === 'published') stat.done++
-        else if (p.state === 'approved' || p.state === 'publishing') stat.pending++
-        else if (p.state === 'pending-review') stat.review++
-        else if (p.state === 'failed' || p.state === 'degraded') stat.problem++
-      }
+      // 口径统一走 plan-stats：空档期单列，绝不并进「有稿待发」
+      const stat = planStats(plans.map(x => x.p))
       return { accountId, plans, stat, slotPlan: slotOf(accountId) }
     })
   }, [calRows, calSlots, cal, accounts, calAcct])
@@ -1091,7 +1264,8 @@ export function ContentPage(props: {
             </div>
             <div className={s.calSum}>
               <span className={s.calSumItem}><span className={`${s.dot} ${s.calStOk}`} />已发 {monthTotals.done}</span>
-              <span className={s.calSumItem}><span className={`${s.dot} ${s.calStAcc}`} />待发 {monthTotals.pending}</span>
+              <span className={s.calSumItem}><span className={`${s.dot} ${s.calStAcc}`} />有稿待发 {monthTotals.pending}</span>
+              {monthTotals.empty > 0 && <span className={s.calSumItem}><span className={`${s.dot} ${s.calStIdle}`} />空档 {monthTotals.empty}</span>}
               <span className={s.calSumItem}><span className={`${s.dot} ${s.calStWarn}`} />待审 {monthTotals.review}</span>
               {monthTotals.problem > 0 && <span className={s.calSumItem}><span className={`${s.dot} ${s.calStBad}`} />异常 {monthTotals.problem}</span>}
             </div>
@@ -1164,11 +1338,18 @@ export function ContentPage(props: {
                           : c.plans.length > 0 && <span className={s.calCnt}>{c.plans.length}</span>}
                       </div>
                       {c.plans.slice(0, 3).map(p => (
-                        <div key={p.id} className={s.planItem} title={`${p.articleTitle} · ${PLAN_STATE_LABEL[p.state] ?? p.state}`}>
+                        <div
+                          key={p.id}
+                          className={s.planItem}
+                          title={`${new Date(p.scheduledAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} ${p.articleTitle} · ${PLAN_STATE_LABEL[p.state] ?? p.state}`}
+                        >
                           <span className={`${s.dot} ${planDot(p.state)}`} />
-                          <span className={s.planT}>{p.articleTitle}</span>
-                          <span className={s.planTime}>
-                            {new Date(p.scheduledAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}
+                          <span className={s.planBody}>
+                            <span className={s.planT}>{p.articleTitle}</span>
+                            <span className={s.planMeta}>
+                              {new Date(p.scheduledAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}
+                              {p.articleId === null && ' · 空档'}
+                            </span>
                           </span>
                         </div>
                       ))}
@@ -1198,19 +1379,29 @@ export function ContentPage(props: {
                             <span className={`${s.pfChip} ${s.pfChipWarn}`}>{ACCOUNT_STATUS_LABEL[acct.status] ?? acct.status}</span>
                           )}
                           <span className={s.laneStat}>
-                            <span>本月 {lane.plans.length} 条</span>
                             <span>已发 {lane.stat.done}</span>
-                            <span>待发 {lane.stat.pending}</span>
-                            <span>待审 {lane.stat.review}</span>
+                            <span>有稿待发 {lane.stat.pending}</span>
+                            {lane.stat.empty > 0 && <span className={s.laneStatAcc}>空档 {lane.stat.empty}</span>}
+                            {lane.stat.review > 0 && <span>待审 {lane.stat.review}</span>}
                             {lane.stat.problem > 0 && <span className={s.laneStatBad}>异常 {lane.stat.problem}</span>}
                             {acct && <span>今日 {acct.sentToday ?? 0}/{acct.dailyLimit}</span>}
                             {acct?.cadence && (
                               <span>{acct.periodLabel ?? '本周'} {acct.periodPublished ?? 0}/{acct.cadence.target}</span>
                             )}
                             {lane.slotPlan.needed > 0 && (
-                              <span className={s.laneStatAcc}>待排 {lane.slotPlan.needed}</span>
+                              <span className={s.laneStatAcc}>缺时段 {lane.slotPlan.needed}</span>
                             )}
                           </span>
+                          {acct && (
+                            <button
+                              className={s.chipBtn}
+                              type="button"
+                              title="选一个日期与时间加一条档期（今天已经过去的时刻也能加）"
+                              onClick={() => openNewSlot(lane.accountId)}
+                            >
+                              ＋ 加一条
+                            </button>
+                          )}
                           {acct && lane.slotPlan.needed > 0 && (
                             <button
                               className={s.chipBtn}
@@ -1219,7 +1410,17 @@ export function ContentPage(props: {
                               title="按本期目标把还差的档期生成成真实计划（只占时段、还没挑文章）"
                               onClick={() => { void genSlots(lane.accountId) }}
                             >
-                              {planBusyId === `gen:${lane.accountId}` ? '生成中…' : `生成待排 ${lane.slotPlan.needed} 条`}
+                              {planBusyId === `gen:${lane.accountId}` ? '生成中…' : `补 ${lane.slotPlan.needed} 条`}
+                            </button>
+                          )}
+                          {acct && (
+                            <button
+                              className={s.chipBtn}
+                              type="button"
+                              title="设发布目标、偏好时段、内容方向"
+                              onClick={() => openCadence(lane.accountId)}
+                            >
+                              排期设置
                             </button>
                           )}
                           {acct && (
@@ -1239,39 +1440,29 @@ export function ContentPage(props: {
                           : (
                             <div className={s.laneList}>
                               {lane.plans.map(({ p, article }) => (article === undefined ? (
-                                /* 待排档期：已占时段、还没挑文章 → 选文章 / 移除 */
+                                /* 空档期：占了时段、还没有文章 → 一个主操作「排这篇」，其余收进次要位 */
                                 <div key={p.id} className={s.slotRow}>
                                   <span className={`${s.dot} ${s.calStIdle}`} />
                                   <span className={s.laneWhen}>{fmtPlanWhen(p.scheduledAt)}</span>
                                   <div className={s.dayMain}>
                                     <div className={s.dayT}>{p.topic ?? SLOT_TITLE}</div>
                                   </div>
-                                  <span className={s.dayState}>待排</span>
+                                  <span className={s.dayState}>空档</span>
                                   <span className={s.rowActs}>
                                     <button
-                                      className={s.chipBtn}
+                                      className={`${s.chipBtn} ${s.chipBtnPrimary}`}
                                       type="button"
                                       disabled={planBusyId === p.id}
-                                      onClick={() => setFillPlan(p)}
+                                      title="填一句选题让 AI 写，或从已有文章里选一篇填进来"
+                                      onClick={() => openFill(p)}
                                     >
-                                      选文章
+                                      排这篇
                                     </button>
-                                    {(p.topic ?? '').trim() !== '' && (
-                                      <button
-                                        className={s.chipBtn}
-                                        type="button"
-                                        disabled={planBusyId === p.id}
-                                        title={`按选题《${p.topic}》让 AI 写一篇新文章`}
-                                        onClick={() => { void aiWriteSlot(p) }}
-                                      >
-                                        AI 写稿
-                                      </button>
-                                    )}
                                     <button
                                       className={s.chipBtn}
                                       type="button"
                                       disabled={planBusyId === p.id}
-                                      title="改时间 / 换文章 / 换账号 / 移除（不走大模型）"
+                                      title="改时间 / 换账号 / 改选题（不走大模型）"
                                       onClick={() => openAdjust(p)}
                                     >
                                       改这条
@@ -1351,10 +1542,27 @@ export function ContentPage(props: {
                 <span className={s.dayCardWk}>周{WEEK_LB[(selDate.getDay() + 6) % 7]}</span>
                 {selDate.toDateString() === new Date().toDateString() && <span className={s.todayPill}>今天</span>}
               </div>
+              <div className={s.grow} />
+              <button
+                className={s.chipBtn}
+                type="button"
+                title="在这一天加一条档期（今天已经过去的时刻也能加）"
+                onClick={() => {
+                  const acctId = calAcct !== ''
+                    ? calAcct
+                    : (accounts.find(a => a.cadence !== undefined) ?? accounts.find(a => a.status === 'active') ?? accounts[0])?.id
+                  if (acctId !== undefined) openNewSlot(acctId, selDate)
+                }}
+              >
+                ＋ 这天加一条
+              </button>
               <button className={s.dayClose} type="button" onClick={() => setSelDate(null)}>×</button>
             </div>
             {selDetail.length === 0 ? (
-              <div className={s.dayEmpty}>这一天没有发布计划。</div>
+              <div className={s.dayEmpty}>
+                这一天没有发布计划。
+                <div className={s.tiny} style={{ marginTop: 6 }}>点右上「＋ 这天加一条」就能补上。</div>
+              </div>
             ) : (
               <div className={s.dayList}>
                 {selDetail.map(({ p, article }) => {
@@ -1379,19 +1587,13 @@ export function ContentPage(props: {
                       </div>
                       <span className={s.rowActs}>
                         {article === undefined && (
-                          <button className={s.chipBtn} type="button" onClick={(e) => { e.stopPropagation(); setFillPlan(p) }}>
-                            选文章
-                          </button>
-                        )}
-                        {article === undefined && (p.topic ?? '').trim() !== '' && (
                           <button
-                            className={s.chipBtn}
+                            className={`${s.chipBtn} ${s.chipBtnPrimary}`}
                             type="button"
-                            disabled={planBusyId === p.id}
-                            title={`按选题《${p.topic}》让 AI 写一篇新文章`}
-                            onClick={(e) => { e.stopPropagation(); void aiWriteSlot(p) }}
+                            title="填一句选题让 AI 写，或从已有文章里选一篇填进来"
+                            onClick={(e) => { e.stopPropagation(); openFill(p) }}
                           >
-                            AI 写稿
+                            排这篇
                           </button>
                         )}
                         <button
@@ -1415,7 +1617,7 @@ export function ContentPage(props: {
                     </div>
                   )
                 })}
-                <div className={s.dayHint}>点某条可打开编辑器；待排档期可「选文章」填成正式计划，已定选题的可「AI 写稿」直接生成。计划到点自动发布（文章须已通过审批）。</div>
+                <div className={s.dayHint}>点某条可打开编辑器；空档期点「排这篇」填文章。计划到点自动发布（文章须已通过审批）。</div>
               </div>
             )}
           </div>
@@ -1541,33 +1743,44 @@ export function ContentPage(props: {
         )}
       </dialog>
 
-      {/* 待排档期「选文章」：选完才是一条真正要发的计划（状态按审核总闸重算） */}
+      {/* 排这篇：一句选题让 AI 写，或从已有文章里挑一篇——空档期的唯一主入口 */}
       <dialog ref={fillDlgRef} className={s.pvDialog} onClick={onFillDialogClick}>
         {fillPlan !== null && (
           <section className={s.pdSheet}>
             <header className={s.pdHead}>
-              <div className={s.pdTitle}>给这条待排档期选一篇文章</div>
+              <div className={s.pdTitle}>排这篇</div>
               <div className={s.pdSub}>
                 {fmtPlanWhen(fillPlan.scheduledAt)} · {PLATFORM_LABEL[fillPlan.platform] ?? fillPlan.platform} ·
                 {' '}{accounts.find(a => a.id === fillPlan.accountId)?.displayName ?? '账号已删除'}
               </div>
             </header>
             <div className={s.pdBody}>
-              {(fillPlan.topic ?? '').trim() !== '' && (
-                <div className={s.pdNote}>
-                  这条档期已定选题《{fillPlan.topic}》——不想挑旧文章？
+              <label className={s.adField}>
+                <span className={s.adLbl}>这条发什么（写一句选题，让 AI 按它写）</span>
+                <input
+                  className={s.input}
+                  value={fillTopic}
+                  placeholder="例：笔记本电池掉电快？先查这 3 个后台进程"
+                  disabled={planBusyId === fillPlan.id}
+                  onChange={e => setFillTopic(e.target.value)}
+                />
+              </label>
+              <div className={s.pdRowMain}>
+                <div className={s.pdActs}>
                   <button
-                    className={s.chipBtn}
+                    className={`${s.chipBtn} ${s.chipBtnPrimary}`}
                     type="button"
-                    disabled={planBusyId === fillPlan.id}
-                    onClick={() => { void aiWriteSlot(fillPlan) }}
+                    disabled={planBusyId === fillPlan.id || fillTopic.trim() === ''}
+                    title="按上面的选题新建一篇并立刻开始写；写完在「文章库」里过审"
+                    onClick={() => { void aiWriteSlot(fillPlan, fillTopic) }}
                   >
-                    {planBusyId === fillPlan.id ? '写作中…' : '让 AI 按选题写一篇'}
+                    {planBusyId === fillPlan.id ? '写作中…' : '让 AI 按这个选题写'}
                   </button>
                 </div>
-              )}
+              </div>
+              <div className={s.pdNote}>或者，从下面已有文章里挑一篇填进这条档期：</div>
               {rows.length === 0 && (
-                <div className={s.pdEmpty}>还没有任何文章：先去「选题库」把选题写成文章，再回来填这条档期。</div>
+                <div className={s.pdEmpty}>还没有任何文章：先在上面填一句选题让 AI 写，或去「选题与热点」生成一篇。</div>
               )}
               {rows.map(r => (
                 <div key={r.article.id} className={s.pdRow}>
@@ -1585,9 +1798,9 @@ export function ContentPage(props: {
                         className={s.chipBtn}
                         type="button"
                         disabled={planBusyId === fillPlan.id}
-                        onClick={() => { void assignArticle(fillPlan, r.article.id) }}
+                        onClick={() => { void assignArticle(fillPlan, r.article.id, fillTopic) }}
                       >
-                        {planBusyId === fillPlan.id ? '填入中…' : '选这篇'}
+                        {planBusyId === fillPlan.id ? '填入中…' : '用这篇'}
                       </button>
                     </div>
                   </div>
@@ -1595,6 +1808,156 @@ export function ContentPage(props: {
               ))}
             </div>
             <button className={s.rdClose} type="button" title="关闭（Esc）" onClick={() => setFillPlan(null)}>×</button>
+          </section>
+        )}
+      </dialog>
+
+      {/* 加一条档期：任意日期时间（今天已过去的时刻也能加，但到点不会自动发） */}
+      <dialog ref={newSlotDlgRef} className={s.pvDialog} onClick={onNewSlotDialogClick}>
+        {newSlot !== null && (
+          <section className={s.pdSheet}>
+            <header className={s.pdHead}>
+              <div className={s.pdTitle}>加一条档期</div>
+              <div className={s.pdSub}>先占住时段，稍后点「排这篇」把文章排进去</div>
+            </header>
+            <div className={s.pdBody}>
+              <div className={s.adGrid}>
+                <label className={s.adField}>
+                  <span className={s.adLbl}>账号（平台随账号走）</span>
+                  <select
+                    className={s.select}
+                    value={newSlot.acctId}
+                    disabled={planBusyId === 'new-slot'}
+                    onChange={e => setNewSlot(v => (v === null ? v : { ...v, acctId: e.target.value }))}
+                  >
+                    {accounts.map(a => (
+                      <option key={a.id} value={a.id}>
+                        {a.displayName} · {PLATFORM_LABEL[a.platform] ?? a.platform}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className={s.adField}>
+                  <span className={s.adLbl}>发布时间</span>
+                  <input
+                    className={s.input}
+                    type="datetime-local"
+                    value={newSlot.at}
+                    disabled={planBusyId === 'new-slot'}
+                    onChange={e => setNewSlot(v => (v === null ? v : { ...v, at: e.target.value }))}
+                  />
+                </label>
+              </div>
+              <label className={s.adField}>
+                <span className={s.adLbl}>选题（可留空，之后在「排这篇」里填）</span>
+                <input
+                  className={s.input}
+                  value={newSlot.topic}
+                  placeholder="（未定选题）"
+                  disabled={planBusyId === 'new-slot'}
+                  onChange={e => setNewSlot(v => (v === null ? v : { ...v, topic: e.target.value }))}
+                />
+              </label>
+              {(() => {
+                const ts = fromLocalInput(newSlot.at)
+                if (ts === undefined) return <div className={s.pdWarn}>时间格式不对，请重新选择。</div>
+                if (ts > Date.now()) return null
+                return (
+                  <div className={s.pdWarn}>
+                    这个时间已经过去了，定时器不会补发；想立刻发就在「内容库」点这篇的「现在发」。
+                  </div>
+                )
+              })()}
+              <div className={s.pdRowMain}>
+                <div className={s.pdActs}>
+                  <button
+                    className={`${s.chipBtn} ${s.chipBtnPrimary}`}
+                    type="button"
+                    disabled={planBusyId === 'new-slot'}
+                    onClick={() => { void saveNewSlot() }}
+                  >
+                    {planBusyId === 'new-slot' ? '添加中…' : '加这条'}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <button className={s.rdClose} type="button" title="关闭（Esc）" onClick={() => setNewSlot(null)}>×</button>
+          </section>
+        )}
+      </dialog>
+
+      {/* 排期设置：目标 / 偏好时段 / 内容方向（规划主场只此一处） */}
+      <dialog ref={cadDlgRef} className={s.pvDialog} onClick={onCadDialogClick}>
+        {cadPlan !== null && (
+          <section className={s.pdSheet}>
+            <header className={s.pdHead}>
+              <div className={s.pdTitle}>排期设置</div>
+              <div className={s.pdSub}>
+                {accounts.find(a => a.id === cadPlan.acctId)?.displayName ?? '账号已删除'} ·
+                {' '}目标决定「还差几篇」，偏好时段决定能排出哪些档期
+              </div>
+            </header>
+            <div className={s.pdBody}>
+              <div className={s.adGrid}>
+                <label className={s.adField}>
+                  <span className={s.adLbl}>周期</span>
+                  <select
+                    className={s.select}
+                    value={cadPlan.period}
+                    disabled={cadSaving}
+                    onChange={e => setCadPlan(v => (v === null ? v : { ...v, period: e.target.value === 'month' ? 'month' : 'week' }))}
+                  >
+                    <option value="week">每周</option>
+                    <option value="month">每月</option>
+                  </select>
+                </label>
+                <label className={s.adField}>
+                  <span className={s.adLbl}>目标篇数（留空 = 不设目标）</span>
+                  <input
+                    className={s.input}
+                    value={cadPlan.target}
+                    inputMode="numeric"
+                    placeholder="7"
+                    disabled={cadSaving}
+                    onChange={e => setCadPlan(v => (v === null ? v : { ...v, target: e.target.value }))}
+                  />
+                </label>
+              </div>
+              <label className={s.adField}>
+                <span className={s.adLbl}>偏好时段（逗号分隔，24 小时制）</span>
+                <input
+                  className={s.input}
+                  value={cadPlan.slots}
+                  placeholder="09:00、20:00"
+                  disabled={cadSaving}
+                  onChange={e => setCadPlan(v => (v === null ? v : { ...v, slots: e.target.value }))}
+                />
+              </label>
+              <label className={s.adField}>
+                <span className={s.adLbl}>内容方向（逗号分隔，AI 写稿时按它选题）</span>
+                <input
+                  className={s.input}
+                  value={cadPlan.pillars}
+                  placeholder="电脑操作技巧、硬件选购"
+                  disabled={cadSaving}
+                  onChange={e => setCadPlan(v => (v === null ? v : { ...v, pillars: e.target.value }))}
+                />
+              </label>
+              <div className={s.pdNote}>目标留空 = 取消周期目标；时段/方向留空 = 清空。改完不会动已排的档期。</div>
+              <div className={s.pdRowMain}>
+                <div className={s.pdActs}>
+                  <button
+                    className={`${s.chipBtn} ${s.chipBtnPrimary}`}
+                    type="button"
+                    disabled={cadSaving}
+                    onClick={() => { void saveCadence() }}
+                  >
+                    {cadSaving ? '保存中…' : '保存'}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <button className={s.rdClose} type="button" title="关闭（Esc）" onClick={() => setCadPlan(null)}>×</button>
           </section>
         )}
       </dialog>
