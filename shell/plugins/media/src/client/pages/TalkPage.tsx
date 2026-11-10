@@ -62,6 +62,8 @@ interface TalkMsg {
   at: number
   text: string
   card?: TalkCard
+  /** 模型正在吐字：气泡上挂光标，且这一条还不算「说完」（不落库，见 persist 的跳过条件）。 */
+  streaming?: boolean
 }
 
 interface ThreadPayload {
@@ -79,13 +81,14 @@ interface PlanChatData {
   baseline?: number
 }
 
-/** `/chat/ask` 的返回：模型拿着账号现状说的话，或明确失败。 */
-interface AskData {
-  reply: string | null
-  fail?: { code: string; message: string }
-  sessionId?: string | null
-  baseline?: number
-}
+/** `/chat/ask/stream` 的 SSE 帧（服务端逐字推，见 api.ts 的 chatAskStream）。 */
+type AskFrame =
+  | { type: 'session'; sessionId: string }
+  | { type: 'reset' }
+  | { type: 'delta'; text: string }
+  | { type: 'done'; reply: string; sessionId: string | null; baseline: number }
+  | { type: 'error'; code: string; message: string; reply?: string | null; sessionId?: string | null; baseline?: number }
+  | { type: 'ping'; at: number }
 
 /** 跨账号会话的固定 id。 */
 const GLOBAL_ID = 'all'
@@ -275,6 +278,8 @@ export function TalkPage(props: {
   const [messages, setMessages] = useState<TalkMsg[]>([])
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  /** 模型正在吐字（气泡里有光标）。与 busy 分开：busy 是「这一轮没结束」，它只管占位要不要显示。 */
+  const [streaming, setStreaming] = useState(false)
   const [input, setInput] = useState('')
   const [plans, setPlans] = useState<Plan[]>([])
   const [applyingId, setApplyingId] = useState<string | null>(null)
@@ -385,6 +390,11 @@ export function TalkPage(props: {
    * `dirtyFor` 只记「这批消息属于哪个会话」，避免「刚加载出来就把空数组写回去」，
    * 也避免切会话时把 A 的消息写进 B。
    */
+  /**
+   * 流式期间置真：中间态不落库（见下面 persist 的 useEffect），收尾时复位。
+   * 用 ref 而不是 state——它只影响副作用判定，不需要为它重渲染。
+   */
+  const streamingRef = useRef(false)
   const dirtyFor = useRef<string | null>(null)
   const markDirty = useCallback((): void => { dirtyFor.current = cur }, [cur])
   const push = useCallback((items: Omit<TalkMsg, 'id' | 'at'>[]): TalkMsg[] => {
@@ -399,6 +409,9 @@ export function TalkPage(props: {
     if (forId === null || messages.length === 0) return
     // 换会话的瞬间 messages 已经是别人的了，这批就不再写（宁可丢一次，不可串号）
     if (forId !== loadedFor.current) { dirtyFor.current = null; return }
+    // 模型还在吐字：这中间每来一小块都会 setMessages，照写等于一秒几十次 POST。
+    // 不清 dirtyFor——收尾那次（streaming 已置 false）会把最终全文写一次。
+    if (streamingRef.current) return
     dirtyFor.current = null
     persist(forId, messages)
   }, [messages, persist])
@@ -760,6 +773,10 @@ export function TalkPage(props: {
    * 「我接不住」——可他手上明明有这个账号的全部真实数据。这类开放式问句的**问法**是
    * 无穷的，只有模型接得住；而数据是有限且真实的，所以由服务端把现状快照塞进 prompt，
    * 模型只负责解释、判断、给建议，不碰任何写操作。
+   *
+   * 走 SSE 逐字读（`/chat/ask/stream`）：dsh 那边 `assistantStream` 一吐字就转成 delta 帧。
+   * 先摆一条空消息、边收边改它——不是等 8 秒蹦出一整段。半路失败就把已经吐出来的话留着，
+   * 后面补一句说明：模型想的和它说的不该被一起吞掉。
    */
   const replyAsk = async (text: string): Promise<void> => {
     const history = messages
@@ -767,22 +784,85 @@ export function TalkPage(props: {
       .slice(-8)
       .map(m => ({ role: m.role as 'user' | 'assistant', text: m.text }))
     history.push({ role: 'user', text })
-    const res = await apiPostRaw<AskData>('/api/media/chat/ask', { accountId: cur, messages: history })
-    if (!res.ok) {
-      push([{ role: 'assistant', text: `没问成：${res.message ?? '请求失败'}${res.code === 'NO_SESSION' ? '（dsh 会话服务没就绪，重启后再试）' : ''}` }])
-      return
+
+    const id = uid()
+    const at = nowMs()
+    const patch = (fn: (cur: TalkMsg) => TalkMsg): void => {
+      setMessages(prev => prev.map(m => (m.id === id ? fn(m) : m)))
     }
-    const data = res.data
-    if (data?.fail) {
-      push([{ role: 'assistant', text: data.fail.message }])
-      return
+    // 先占位再请求：请求本身也要时间（拼快照 + 派 prompt），空着等就是白等
+    streamingRef.current = true
+    setStreaming(true)
+    markDirty()
+    setMessages(prev => [...prev, { id, at, role: 'assistant', text: '', streaming: true }])
+
+    let acc = ''
+    let settled = false
+    try {
+      const res = await fetch('/api/media/chat/ask/stream', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accountId: cur, messages: history }),
+      })
+      // 准备阶段就被否掉的（没账号 / 没会话服务）还是 JSON，不是流
+      if (!(res.headers.get('content-type') ?? '').includes('text/event-stream')) {
+        const j = await res.json().catch(() => null) as { message?: string; code?: string } | null
+        const why = j?.message ?? `HTTP ${res.status}`
+        acc = `没问成：${why}${j?.code === 'NO_SESSION' ? '（dsh 会话服务没就绪，重启后再试）' : ''}`
+        patch(m => ({ ...m, text: acc }))
+        settled = true
+        return
+      }
+      if (!res.body) throw new Error('响应没有流式 body')
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buf = ''
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        const frames = buf.split('\n\n')
+        buf = frames.pop() ?? ''
+        for (const chunk of frames) {
+          const line = chunk.match(/^data: (.+)$/m)
+          if (!line) continue
+          let frame: AskFrame
+          try { frame = JSON.parse(line[1]) as AskFrame } catch { continue }
+          if (frame.type === 'delta') {
+            acc += frame.text
+            patch(m => ({ ...m, text: acc }))
+          } else if (frame.type === 'reset') {
+            // 模型重试了一次：把上一条说废的开头清掉，别接成两截
+            acc = ''
+            patch(m => ({ ...m, text: '' }))
+          } else if (frame.type === 'done') {
+            acc = frame.reply
+            patch(m => ({ ...m, text: acc }))
+            settled = true
+          } else if (frame.type === 'error') {
+            const head = (frame.reply ?? acc).trim()
+            acc = head === '' ? frame.message : `${head}\n\n（${frame.message}）`
+            patch(m => ({ ...m, text: acc }))
+            settled = true
+          }
+        }
+        if (settled) break
+      }
+      if (!settled) {
+        // 流断了（切走页面 / 网络断）：已收到的留着，说清这条没说完
+        acc = acc.trim() === '' ? '模型这次没说完就断了，再说一遍试试。' : `${acc}\n\n（这条没说完，连接断了）`
+        patch(m => ({ ...m, text: acc }))
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      acc = acc.trim() === '' ? `没问成：${msg}` : `${acc}\n\n（没说完：${msg}）`
+      patch(m => ({ ...m, text: acc }))
+    } finally {
+      streamingRef.current = false
+      setStreaming(false)
+      // 关键：复位流式标记后再落一次 messages，触发持久化写最终全文
+      setMessages(prev => prev.map(m => (m.id === id ? { ...m, streaming: false } : m)))
     }
-    const reply = data?.reply?.trim() ?? ''
-    if (reply === '') {
-      push([{ role: 'assistant', text: '模型这次没回话，再说一遍试试。' }])
-      return
-    }
-    push([{ role: 'assistant', text: reply }])
   }
 
   /** 全局会话：只给跨账号视角，不代替某个账号做具体动作。 */
@@ -1280,7 +1360,7 @@ export function TalkPage(props: {
               }))}
             </Fragment>
           ))}
-          {busy && <div className={s.talkThinking}>在想…</div>}
+          {busy && !streaming && <div className={s.talkThinking}>在想…</div>}
         </div>
 
         <div className={s.talkComposer}>
@@ -1381,7 +1461,18 @@ function renderMsg(m: TalkMsg, act: MsgActions): JSX.Element {
         {mine ? '我' : 'AI'}
       </span>
       <div className={s.talkMsgBody}>
-        {m.text !== '' && <div className={s.talkBubble}>{m.text}</div>}
+        {m.text !== '' && (
+          <div className={s.talkBubble}>
+            {m.text}
+            {m.streaming === true && <span className={s.talkStreamCur} />}
+          </div>
+        )}
+        {m.text === '' && m.streaming === true && (
+          <div className={s.talkBubble}>
+            <span className={s.talkStreamHint}>正在读这个账号的现状…</span>
+            <span className={s.talkStreamCur} />
+          </div>
+        )}
 
         {card?.type === 'proposal' && (
           <div className={s.talkCard}>

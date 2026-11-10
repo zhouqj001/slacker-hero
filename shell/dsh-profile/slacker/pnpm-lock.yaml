@@ -505,7 +505,7 @@ packages:
     resolution: {integrity: sha512-n12NohV3mrUyUL2o93IgG/ifeW9FTyeJn3zDxkhwa8MJ9Fxg3HQMlA3RiGmD/3UnJvheztkjjQAjA2T4LmUcpw==}
 
   '@slacker/media@file:deps/slacker-media-0.1.0.tgz':
-    resolution: {integrity: sha512-G4U6nzy512Ej2f4Yfdp+BiiIdH4mjt40gbhlhwqUjHDevZyLHg74ATGvLyAixUjcjzZpSKDbbXrVegSEv2hzgg==, tarball: file:deps/slacker-media-0.1.0.tgz}
+    resolution: {integrity: sha512-ZqIKNL70OCAPxaBTRDo8VsAiqjdvQ5CjQwpditnlA216UCp3Ck5zW6ud2dA3laKzC7x2Osyw8xupLsTKVjdnZg==, tarball: file:deps/slacker-media-0.1.0.tgz}
     version: 0.1.0
 
   '@slacker/novel@file:deps/slacker-novel-0.1.0.tgz':

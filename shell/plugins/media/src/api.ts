@@ -76,13 +76,19 @@ interface MediaSessionController {
     },
     signal: AbortSignal,
   ): Promise<{ accepted: true }>
+  /**
+   * 跟随会话日志。`assistantStream: true` 时会额外推 `{type:'assistant-stream'}` 帧——
+   * 那是**模型正在吐字**的增量（StreamChunk，`text-delta` 里是这一小块文本），
+   * 不 opt-in 就只拿得到回合结束后的整段 assistant/message。
+   */
   follow(
-    request: { address: { kind: 'session'; sessionId: string } },
+    request: { address: { kind: 'session'; sessionId: string }; assistantStream?: true },
     signal: AbortSignal,
   ): AsyncIterable<{
     type: string
     event?: { type: string; data: unknown }
     records?: ReadonlyArray<{ type: string; event?: { type: string; data: unknown } }>
+    frame?: { type: string; chunk?: { type?: string; text?: string } }
   }>
 }
 
@@ -122,10 +128,24 @@ function turnEndFailure(reason: unknown): LlmErrorInfo | undefined {
  * 只有快照里第 baseline 个之后的 assistant/message 与 turn/end 才算本轮的。
  *
  * 失败返回 failure（fail-closed），不静默兜底。返回的 baseline 可直接用于下一轮调用。
+ *
+ * 传 `onDelta` 就要求 dsh **边想边说**：follow 带 `assistantStream: true`，模型吐一个字
+ * 就回调一次（`text-delta` 增量），调用方可以直接转成 SSE 帧写给前端。不传则一路静默，
+ * 只在回合结束时拿到整段——那是「等结果」而不是「看它想」，用户会觉得卡死。
+ * 重试（`assistant/attempt` 换一个 attempt）会先回 `onReset`，调用方据此清空已显示的部分，
+ * 否则失败的那次和重来的那次会拼在一起，重复且读不通。
  */
 async function askSession(
   ctrl: MediaSessionController,
-  opts: { title: string; prompt: string; signal: AbortSignal; sessionId?: string; baseline?: number },
+  opts: {
+    title: string
+    prompt: string
+    signal: AbortSignal
+    sessionId?: string
+    baseline?: number
+    onDelta?: (delta: string) => void
+    onReset?: () => void
+  },
 ): Promise<{ text: string; failure?: LlmErrorInfo; sessionId: string | null; baseline: number; accepted: boolean }> {
   const base = opts.baseline ?? 0
   let sessionId = opts.sessionId ?? null
@@ -164,10 +184,31 @@ async function askSession(
       }
       return false
     }
-    const frames = ctrl.follow({ address: { kind: 'session', sessionId } }, opts.signal)
+    const frames = ctrl.follow(
+      {
+        address: { kind: 'session', sessionId },
+        ...(opts.onDelta !== undefined ? { assistantStream: true as const } : {}),
+      },
+      opts.signal,
+    )
     let ended = false
     for await (const frame of frames) {
       if (frame.type === 'snapshot') {
+        // 打开跟随的时候模型可能已经在吐字了：snapshot 里带着这段 attempt 已经产出的
+        // 原始 chunk（baseline.stream），不补上，前端会从半句话开始显示。
+        if (opts.onDelta !== undefined) {
+          const seed = (frame as {
+            assistantStream?: { activeAttempt?: { stream?: readonly { type?: string; text?: string }[] } }
+          }).assistantStream?.activeAttempt?.stream ?? []
+          const head = seed
+            .filter(c => c?.type === 'text-delta' && typeof c.text === 'string')
+            .map(c => c.text as string)
+            .join('')
+          if (head !== '') {
+            opts.onReset?.()
+            opts.onDelta(head)
+          }
+        }
         for (const rec of frame.records ?? []) {
           if (rec.type === 'event' && rec.event && handle(rec.event.type, rec.event.data, false)) {
             ended = true
@@ -176,6 +217,14 @@ async function askSession(
         }
       } else if (frame.type === 'event' && frame.event) {
         if (handle(frame.event.type, frame.event.data, true)) ended = true
+      } else if (frame.type === 'assistant-stream' && opts.onDelta !== undefined) {
+        const inner = frame.frame
+        if (inner?.type === 'start') {
+          opts.onReset?.() // 新一轮 attempt：把上一条（可能失败重试的）文本清掉
+        } else if (inner?.type === 'chunk' && inner.chunk?.type === 'text-delta'
+          && typeof inner.chunk.text === 'string' && inner.chunk.text !== '') {
+          opts.onDelta(inner.chunk.text)
+        }
       }
       if (ended) break
     }
@@ -2652,6 +2701,93 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
   }
 
   /**
+   * `/chat/ask` 与 `/chat/ask/stream` 共用的准备段：校验入参 → 拼账号现状快照 → 拼 prompt
+   * → 找回（或没有）上一轮的会话语柄。两条路由只差「怎么把回答交给前端」，其余必须一致，
+   * 否则同一句话走同步还是走流式，模型看到的东西会不一样。
+   */
+  const prepareAsk = async (request: Request): Promise<{ fail: Response } | {
+    ctrl: MediaSessionController
+    title: string
+    promptText: string
+    accountId: string
+    cross: boolean
+    reuseId: string | undefined
+    baseline: number | undefined
+    saveTurn: (turn: { sessionId: string; baseline: number }) => Promise<void>
+  }> => {
+    const body = await readJson<{
+      accountId?: string
+      messages?: { role?: string; text?: string }[]
+      sessionId?: string
+      baseline?: number
+    }>(request)
+    const accountId = typeof body?.accountId === 'string' ? body.accountId.trim() : ''
+    if (accountId === '') {
+      return { fail: json({ ok: false, code: 'INVALID_REQUEST', message: 'accountId 必填' }, 400) }
+    }
+    const cross = accountId === 'all'
+    const account = cross ? null : (domain.table('account').get(accountId) ?? null)
+    if (!cross && account === null) {
+      return { fail: json({ ok: false, code: 'ACCOUNT_NOT_FOUND', message: `账号 ${accountId} 不存在` }, 404) }
+    }
+    const messages: NlTurn[] = (Array.isArray(body?.messages) ? body.messages : [])
+      .filter((t): t is { role: 'user' | 'assistant'; text: string } =>
+        (t?.role === 'user' || t?.role === 'assistant') && typeof t?.text === 'string' && t.text.trim() !== '')
+      .map(t => ({ role: t.role, text: t.text.trim() }))
+    const last = messages[messages.length - 1]
+    if (!last || last.role !== 'user') {
+      return { fail: json({ ok: false, code: 'INVALID_REQUEST', message: '最后一条消息必须是用户的输入' }, 400) }
+    }
+    const ctrl = (ctx as unknown as { sessionController?: MediaSessionController }).sessionController
+    if (!ctrl?.create) {
+      return { fail: json({ ok: false, code: 'NO_SESSION', message: 'dsh 会话服务未就绪，请重启后重试' }, 409) }
+    }
+
+    const snapshot = talkSnapshotOf(domain, account, effectiveAutoRelease(domain, config))
+    const { system, user } = buildTalkAskPrompts(snapshot, last.text, messages.slice(0, -1))
+    const promptText = [
+      system, '', '---', '',
+      user, '',
+      '【输出要求】直接把回答作为你的回复输出；不要写入文件、不要调用任何工具、不要输出执行计划。',
+    ].join('\n')
+
+    // 会话语柄：账号存 `talkChat` 槽，跨账号存 global KV（键 `chat:talk:all`）。
+    // 与 planChat 分开存——两边 baseline 各算各的回合数，混用会读到别人那轮的帧。
+    const talkKey = `chat:talk:${accountId}`
+    const g = domain.global.get() as Record<string, unknown>
+    const stored = cross
+      ? (typeof g[talkKey] === 'object' && g[talkKey] !== null
+        ? (g[talkKey] as { sessionId?: string; baseline?: number })
+        : undefined)
+      : account?.talkChat
+    const reuseId = (typeof stored?.sessionId === 'string' && stored.sessionId !== '' ? stored.sessionId : undefined)
+      ?? (typeof body?.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined)
+    const baseline = typeof stored?.baseline === 'number'
+      ? stored.baseline
+      : (typeof body?.baseline === 'number' && Number.isInteger(body.baseline) && body.baseline >= 0 ? body.baseline : undefined)
+    const saveTurn = async (turn: { sessionId: string; baseline: number }): Promise<void> => {
+      if (cross) {
+        await domain.global.set({ ...(domain.global.get() as Record<string, unknown>), [talkKey]: turn })
+      } else {
+        await domain.table('account').update(accountId, (cur) => ({ ...cur, talkChat: turn }))
+      }
+    }
+
+    return {
+      ctrl,
+      title: cross
+        ? '媒体工作台 · 全局问诊'
+        : `媒体工作台 · 问诊 · ${(account?.displayName ?? accountId).slice(0, 16)}`,
+      promptText,
+      accountId,
+      cross,
+      reuseId,
+      baseline,
+      saveTurn,
+    }
+  }
+
+  /**
    * POST /api/media/chat/ask — 对话里「不是任何一个固定动作」的那部分：问诊、解释、建议。
    *
    * 为什么要有这条：`/plan/chat` 只管排期，别的问句全被前端关键词路由挡住，回一句
@@ -2664,84 +2800,30 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
    * 库里其实没动」——那比不回答坏得多。
    *
    * accountId 传 `all` 是跨账号视图（左栏「全局」会话）。
+   * 一次攒完再返回（`/chat/ask/stream` 才是边想边吐字的那条）。
    */
   const chatAsk: ConnectionFetchRoute = {
     path: `${ROUTE_PREFIX}/chat/ask`,
     methods: ['POST'],
     requestBody: 'buffered',
     fetch: async (request) => {
-      const body = await readJson<{
-        accountId?: string
-        messages?: { role?: string; text?: string }[]
-        sessionId?: string
-        baseline?: number
-      }>(request)
-      const accountId = typeof body?.accountId === 'string' ? body.accountId.trim() : ''
-      if (accountId === '') {
-        return json({ ok: false, code: 'INVALID_REQUEST', message: 'accountId 必填' }, 400)
-      }
-      const cross = accountId === 'all'
-      const account = cross ? null : (domain.table('account').get(accountId) ?? null)
-      if (!cross && account === null) {
-        return json({ ok: false, code: 'ACCOUNT_NOT_FOUND', message: `账号 ${accountId} 不存在` }, 404)
-      }
-      const messages: NlTurn[] = (Array.isArray(body?.messages) ? body.messages : [])
-        .filter((t): t is { role: 'user' | 'assistant'; text: string } =>
-          (t?.role === 'user' || t?.role === 'assistant') && typeof t?.text === 'string' && t.text.trim() !== '')
-        .map(t => ({ role: t.role, text: t.text.trim() }))
-      const last = messages[messages.length - 1]
-      if (!last || last.role !== 'user') {
-        return json({ ok: false, code: 'INVALID_REQUEST', message: '最后一条消息必须是用户的输入' }, 400)
-      }
-      const ctrl = (ctx as unknown as { sessionController?: MediaSessionController }).sessionController
-      if (!ctrl?.create) {
-        return json({ ok: false, code: 'NO_SESSION', message: 'dsh 会话服务未就绪，请重启后重试' }, 409)
-      }
+      const p = await prepareAsk(request)
+      if ('fail' in p) return p.fail
 
-      const snapshot = talkSnapshotOf(domain, account, effectiveAutoRelease(domain, config))
-      const { system, user } = buildTalkAskPrompts(snapshot, last.text, messages.slice(0, -1))
-      const promptText = [
-        system, '', '---', '',
-        user, '',
-        '【输出要求】直接把回答作为你的回复输出；不要写入文件、不要调用任何工具、不要输出执行计划。',
-      ].join('\n')
-
-      // 会话语柄：账号存 `talkChat` 槽，跨账号存 global KV（键 `chat:talk:all`）。
-      // 与 planChat 分开存——两边 baseline 各算各的回合数，混用会读到别人那轮的帧。
-      const talkKey = `chat:talk:${accountId}`
-      const g = domain.global.get() as Record<string, unknown>
-      const stored = cross
-        ? (typeof g[talkKey] === 'object' && g[talkKey] !== null
-          ? (g[talkKey] as { sessionId?: string; baseline?: number })
-          : undefined)
-        : account?.talkChat
-      const reuseId = (typeof stored?.sessionId === 'string' && stored.sessionId !== '' ? stored.sessionId : undefined)
-        ?? (typeof body?.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined)
-      const baseline = typeof stored?.baseline === 'number'
-        ? stored.baseline
-        : (typeof body?.baseline === 'number' && Number.isInteger(body.baseline) && body.baseline >= 0 ? body.baseline : undefined)
-
-      const askOnce = (sessionId?: string) => askSession(ctrl, {
-        title: cross
-          ? '媒体工作台 · 全局问诊'
-          : `媒体工作台 · 问诊 · ${(account?.displayName ?? accountId).slice(0, 16)}`,
-        prompt: promptText,
+      const askOnce = (sessionId?: string) => askSession(p.ctrl, {
+        title: p.title,
+        prompt: p.promptText,
         signal: request.signal,
         sessionId,
-        baseline: sessionId !== undefined ? baseline : undefined,
+        baseline: sessionId !== undefined ? p.baseline : undefined,
       })
-      let asked = await askOnce(reuseId)
-      if (asked.failure !== undefined && reuseId !== undefined && !asked.accepted) {
+      let asked = await askOnce(p.reuseId)
+      if (asked.failure !== undefined && p.reuseId !== undefined && !asked.accepted) {
         // 持久化的会话可能已随 dsh 重启失效：prompt 没被接受时开新会话重试一次
         asked = await askOnce(undefined)
       }
       if (asked.sessionId !== null) {
-        const saved = { sessionId: asked.sessionId, baseline: asked.baseline }
-        if (cross) {
-          await domain.global.set({ ...(domain.global.get() as Record<string, unknown>), [talkKey]: saved })
-        } else {
-          await domain.table('account').update(accountId, (cur) => ({ ...cur, talkChat: saved }))
-        }
+        await p.saveTurn({ sessionId: asked.sessionId, baseline: asked.baseline })
       }
       const turn = { sessionId: asked.sessionId, baseline: asked.baseline }
       if (asked.failure) {
@@ -2762,6 +2844,117 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
         })
       }
       return json({ ok: true, data: { reply, ...turn } })
+    },
+  }
+
+  /**
+   * POST /api/media/chat/ask/stream — 同上，但**边说边发**（SSE）。
+   *
+   * 区别只在传输：dsh 那边 follow 带 `assistantStream: true`，模型每吐一小块文本就
+   * 回调一次，这里攒 60ms 的窗口写成 `delta` 帧。不这么做的话，长回答要等 8 秒才
+   * 一次性蹦出来，用户以为卡死了——而它其实一直在想。
+   *
+   * 帧协议：
+   *   {"type":"session","sessionId"}                复用的会话（可先显示「在同一个会话里接着问」）
+   *   {"type":"reset"}                              模型重试了一次，把已显示的部分清掉
+   *   {"type":"delta","text":"..."}                 增量文本，前端追加
+   *   {"type":"done","reply":"...","sessionId":..,"baseline":..}  收尾，reply 是权威全文
+   *   {"type":"error","code":..,"message":..}       失败（同样带 reply 会有半句话，能看）
+   *   {"type":"ping","at"}                          10 秒一次心跳，防中间层掐断静默流
+   */
+  const chatAskStream: ConnectionFetchRoute = {
+    path: `${ROUTE_PREFIX}/chat/ask/stream`,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const p = await prepareAsk(request)
+      if ('fail' in p) return p.fail
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          let dead = false
+          const send = (data: object): void => {
+            if (dead) return
+            try {
+              controller.enqueue(encoder.encode(sseEvent(data)))
+            } catch {
+              dead = true // 客户端断开：后面照常跑完收尾，只是不再往外写
+            }
+          }
+
+          // 增量聚合：token 级 delta 一秒几十个，逐个 enqueue 既费带宽又让前端 setState
+          // 打成风暴。攒够 60ms 或 40 字再发，首字不延迟、整句不卡顿。
+          let pending = ''
+          let lastFlush = 0
+          const flush = (force = false): void => {
+            if (pending === '') return
+            const now = Date.now()
+            if (!force && now - lastFlush < 60 && pending.length < 40) return
+            send({ type: 'delta', text: pending })
+            pending = ''
+            lastFlush = now
+          }
+          let ticks = 0
+          const timer = setInterval(() => {
+            if (dead) return
+            flush(true)
+            if (++ticks % 125 === 0) send({ type: 'ping', at: Date.now() })
+          }, 80)
+
+          let asked: Awaited<ReturnType<typeof askSession>> | null = null
+          try {
+            if (p.reuseId !== undefined) send({ type: 'session', sessionId: p.reuseId })
+            const askOnce = (sessionId?: string) => askSession(p.ctrl, {
+              title: p.title,
+              prompt: p.promptText,
+              signal: request.signal,
+              sessionId,
+              baseline: sessionId !== undefined ? p.baseline : undefined,
+              onDelta: (delta) => { pending += delta },
+              onReset: () => { pending = ''; send({ type: 'reset' }) },
+            })
+            asked = await askOnce(p.reuseId)
+            if (asked.failure !== undefined && p.reuseId !== undefined && !asked.accepted) {
+              // 会话在 dsh 重启后失效：清掉已显示的空壳，开新会话重来一次
+              pending = ''
+              send({ type: 'reset' })
+              asked = await askOnce(undefined)
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            asked = {
+              text: '', sessionId: null, baseline: 0, accepted: false,
+              failure: { code: 'SERVER', zh: `会话派工失败：${msg}`, action: '请查看日志或稍后重试' },
+            }
+          } finally {
+            clearInterval(timer)
+          }
+
+          flush(true)
+          if (asked.sessionId !== null) {
+            try {
+              await p.saveTurn({ sessionId: asked.sessionId, baseline: asked.baseline })
+            } catch { /* 会话句柄没存上不影响这轮回答 */ }
+          }
+          const turn = { sessionId: asked.sessionId, baseline: asked.baseline }
+          const full = asked.text.trim()
+          if (asked.failure) {
+            send({
+              type: 'error',
+              code: 'LLM_UNAVAILABLE',
+              message: `大模型调用失败：${asked.failure.zh}（${asked.failure.action}）`,
+              reply: full === '' ? null : full,
+              ...turn,
+            })
+          } else if (full === '') {
+            send({ type: 'error', code: 'EMPTY_REPLY', message: '模型这轮没说话，再说一遍试试', reply: null, ...turn })
+          } else {
+            send({ type: 'done', reply: full, ...turn })
+          }
+          try { controller.close() } catch { /* already closed */ }
+        },
+      })
+      return sseResponse(stream)
     },
   }
 
@@ -4060,6 +4253,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     plan, planSave, planSlots, planChat, planChatReset, planApply, planApprove, planRun, planDelete,
     chatThread,
     chatAsk,
+    chatAskStream,
     publishManual,
     openExternalUrl,
     review, reviewSave, reviewSync,
