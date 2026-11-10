@@ -13,6 +13,7 @@ import { DispatchModal, type DispatchConfirmPayload, type DispatchNote, type Dis
 import { AccountsPage } from './pages/AccountsPage.tsx'
 import { ContentPage, type ContentTab } from './pages/ContentPage.tsx'
 import { MetricsPage } from './pages/MetricsPage.tsx'
+import { TalkPage } from './pages/TalkPage.tsx'
 import { SettingsPage } from './pages/SettingsPage.tsx'
 import { TopicsPage } from './pages/TopicsPage.tsx'
 
@@ -64,9 +65,10 @@ interface GenState {
   warns?: string[]
 }
 
-type Page = 'workbench' | 'accounts' | 'content' | 'topics' | 'metrics' | 'settings'
+type Page = 'talk' | 'workbench' | 'accounts' | 'content' | 'topics' | 'metrics' | 'settings'
 
 const PAGE_META: Record<Page, { zh: string; en: string }> = {
+  talk: { zh: '对话', en: 'Talk' },
   workbench: { zh: '内容工作台', en: 'Media Studio' },
   accounts: { zh: '账号管理', en: 'Accounts' },
   content: { zh: '内容管理', en: 'Content' },
@@ -90,7 +92,8 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
   const [error, setError] = useState<string | null>(null)
 
   // 页面切换
-  const [page, setPage] = useState<Page>('workbench')
+  // 默认落在「对话」：说一句就动手，比先看仪表盘再找入口少两步
+  const [page, setPage] = useState<Page>('talk')
   const [contentTab, setContentTab] = useState<ContentTab>('articles')
   const [contentOpen, setContentOpen] = useState(false)
   /** 从账号卡跳「发布节奏」时要预选的账号（换一次就自增 key，确保再点同账号也能刷新） */
@@ -843,6 +846,7 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
           </div>
         </div>
         <nav className={s.nav}>
+          {navGroup('talk', '对话')}
           {navGroup('workbench', '工作台')}
           {navGroup('accounts', '账号管理')}
           {navGroup('content', '内容管理', { chev: true })}
@@ -965,8 +969,21 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
         )}
 
         <div className={s.pageScroll}>
-          <div className={s.pagePad}>
-            <div className={s.page} key={page}>
+          <div className={page === 'talk' ? `${s.pagePad} ${s.pagePadFill}` : s.pagePad}>
+            <div className={page === 'talk' ? `${s.page} ${s.pageFill}` : s.page} key={page}>
+              {page === 'talk' && (
+                <TalkPage
+                  accounts={accounts}
+                  reloadAccounts={loadAccounts}
+                  onError={showError}
+                  onOpenRhythm={accountId => {
+                    setFocusAcct(accountId)
+                    setContentTab('rhythm')
+                    setPage('content')
+                  }}
+                />
+              )}
+
               {page === 'workbench' && (
                 <div className={s.wbGrid}>
                   {/* ---- 动态流列 ---- */}

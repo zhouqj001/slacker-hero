@@ -2231,3 +2231,255 @@
 .chipBtnPrimary:disabled { opacity: .5; }
 /* 账号卡上的「空档」数：和普通灰字区分开，提醒它是没稿的 */
 .periodEmpty { color: var(--ms-warn); }
+
+/* ==================================================================== 对话
+ * 三列：会话列表 / 消息流 / 账号上下文。
+ * 这一页自己占满高度、内部滚动（消息多了不该把整页顶长），
+ * 所以配 .pagePadFill + .pageFill 把外层 padding 与动画让掉。
+ */
+.pagePadFill { padding: 0; max-width: none; height: 100%; display: flex; }
+.pageFill { flex: 1; min-height: 0; display: flex; animation: none; }
+
+.talkWrap {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 206px minmax(0, 1fr) 266px;
+}
+
+/* ---- 左：会话列表 ---- */
+.talkSessions {
+  border-right: 1px solid var(--ms-border);
+  background: var(--ms-sidebar);
+  overflow-y: auto;
+  padding: 12px 8px 20px;
+}
+.talkSideHead {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  color: var(--ms-text4);
+  text-transform: uppercase;
+  padding: 4px 8px 8px;
+}
+.talkThread {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.talkThread:hover { background: var(--ms-hover); }
+.talkThreadOn { background: var(--ms-surface); box-shadow: 0 1px 2px rgba(23,29,49,.06); }
+.talkThreadBody { min-width: 0; display: flex; flex-direction: column; gap: 1px; flex: 1; }
+.talkThreadName {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ms-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.talkThreadSub {
+  font-size: 10.5px;
+  color: var(--ms-text3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.talkBadgeWarn {
+  flex: 0 0 auto;
+  width: 15px; height: 15px;
+  border-radius: 50%;
+  background: var(--ms-warn-soft);
+  color: var(--ms-warn);
+  font-size: 10px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.talkAv {
+  flex: 0 0 auto;
+  width: 24px; height: 24px;
+  border-radius: 8px;
+  background: #c3cbdb;
+  color: #fff;
+  font-size: 11px; font-weight: 600;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.talkAvWarn { background: var(--ms-warn); }
+.talkAvMe { background: var(--ms-accent); }
+
+/* ---- 中：消息流 ---- */
+.talkMain { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--ms-surface); }
+.talkHead {
+  flex: 0 0 auto;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--ms-border);
+  display: flex; align-items: center; gap: 10px;
+}
+.talkHeadName { font-size: 13.5px; font-weight: 650; color: var(--ms-text); }
+.talkHeadSub { font-size: 11px; color: var(--ms-text3); margin-top: 2px; }
+.talkBody { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 8px; display: flex; flex-direction: column; gap: 12px; }
+.talkEmpty { margin: auto; text-align: center; max-width: 380px; color: var(--ms-text3); }
+.talkEmptyT { font-size: 14px; font-weight: 600; color: var(--ms-text2); margin-bottom: 6px; }
+.talkEmptyS { font-size: 12px; line-height: 1.8; }
+.talkThinking { font-size: 12px; color: var(--ms-text3); padding-left: 32px; }
+
+.talkMsg { display: flex; gap: 8px; align-items: flex-start; }
+.talkMsgMine { flex-direction: row-reverse; }
+.talkMsgBody { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; max-width: 620px; }
+.talkMsgMine .talkMsgBody { align-items: flex-end; }
+.talkBubble {
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--ms-text);
+  background: var(--ms-surface-2);
+  border-radius: 10px;
+  padding: 8px 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.talkMsgMine .talkBubble { background: var(--ms-accent); color: #fff; }
+
+/* 卡片：对话里每个「我做了什么 / 建议做什么」都长这样，别用纯文本代替 */
+.talkCard {
+  width: 100%;
+  border: 1px solid var(--ms-border);
+  border-radius: 10px;
+  background: var(--ms-surface);
+  overflow: hidden;
+}
+.talkCardHead {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 12px;
+  font-size: 12px; font-weight: 600; color: var(--ms-text);
+  border-bottom: 1px solid var(--ms-border);
+}
+.talkTagOk, .talkTagPending, .talkTagBad, .talkTagIdle {
+  flex: 0 0 auto;
+  font-size: 10px; font-weight: 600;
+  padding: 1px 7px; border-radius: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.talkTagOk { background: var(--ms-success-soft); color: var(--ms-success); }
+.talkTagPending { background: var(--ms-warn-soft); color: var(--ms-warn); }
+.talkTagBad { background: var(--ms-danger-soft); color: var(--ms-danger); }
+.talkTagIdle { background: var(--ms-track); color: var(--ms-text3); }
+.talkCardNums {
+  display: flex; flex-wrap: wrap; gap: 12px;
+  padding: 8px 12px;
+  font-size: 11px; color: var(--ms-text3);
+}
+.talkCardNums b { color: var(--ms-text); font-weight: 600; }
+.talkCardList { border-top: 1px dashed var(--ms-border); max-height: 190px; overflow-y: auto; }
+.talkCardRow { display: flex; gap: 10px; padding: 5px 12px; font-size: 11.5px; }
+.talkCardRowDel { color: var(--ms-text3); }
+.talkCardRowDel .talkCardT { text-decoration: line-through; }
+.talkCardWhen { flex: 0 0 auto; color: var(--ms-text2); font-variant-numeric: tabular-nums; }
+.talkCardT { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.talkCardFoot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--ms-border);
+  background: var(--ms-canvas);
+}
+.talkCardNote { margin-right: auto; font-size: 11px; color: var(--ms-text3); line-height: 1.6; }
+.talkWarnBox {
+  margin: 8px 12px 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--ms-warn-soft);
+  color: var(--ms-warn);
+  font-size: 11px;
+}
+
+/* 数据卡：只画真实条数，不画装饰 */
+.talkBars { display: flex; align-items: flex-end; gap: 8px; height: 86px; padding: 10px 12px 0; }
+.talkBarCol { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 2px; height: 100%; justify-content: flex-end; }
+.talkBarTrack { width: 100%; flex: 1; display: flex; align-items: flex-end; }
+.talkBarFill { display: block; width: 100%; min-height: 2px; border-radius: 3px 3px 0 0; background: var(--ms-accent-dim); }
+.talkBarNum { font-size: 10px; color: var(--ms-text2); font-variant-numeric: tabular-nums; }
+.talkBarLabel { font-size: 9.5px; color: var(--ms-text4); }
+
+.talkReceipt {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--ms-success);
+  background: var(--ms-success-soft);
+  border-radius: 8px;
+  padding: 6px 10px;
+  align-self: flex-start;
+}
+.talkReceiptDot { width: 6px; height: 6px; border-radius: 50%; background: var(--ms-success); flex: 0 0 auto; }
+.talkNote {
+  font-size: 11.5px; color: var(--ms-text2); line-height: 1.7;
+  background: var(--ms-canvas);
+  border: 1px solid var(--ms-border);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+/* ---- 输入区 ---- */
+.talkComposer {
+  flex: 0 0 auto;
+  display: flex; align-items: flex-end; gap: 8px;
+  padding: 10px 20px 14px;
+  border-top: 1px solid var(--ms-border);
+}
+.talkInput {
+  flex: 1;
+  min-height: 40px;
+  max-height: 120px;
+  resize: none;
+  border: 1px solid var(--ms-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  font-family: inherit;
+  color: var(--ms-text);
+  background: var(--ms-surface);
+  outline: none;
+}
+.talkInput:focus { border-color: var(--ms-accent); box-shadow: 0 0 0 3px var(--ms-accent-soft); }
+
+/* ---- 右：账号上下文 ---- */
+.talkCtx {
+  border-left: 1px solid var(--ms-border);
+  background: var(--ms-canvas);
+  overflow-y: auto;
+  padding: 12px 12px 24px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.talkCtxSec { display: flex; flex-direction: column; gap: 6px; }
+.talkCtxT { font-size: 10.5px; font-weight: 600; color: var(--ms-text4); letter-spacing: .06em; }
+.talkCtxHint { font-weight: 500; color: var(--ms-text4); letter-spacing: 0; }
+.talkCtxCard {
+  background: var(--ms-surface);
+  border: 1px solid var(--ms-border);
+  border-radius: 10px;
+  padding: 9px 10px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--ms-text2);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.talkCtxAcct { display: flex; align-items: center; gap: 7px; margin-bottom: 3px; }
+.talkCtxRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.talkCtxMode {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ms-border);
+  font-size: 11px;
+  color: var(--ms-text3);
+  line-height: 1.6;
+}
+.talkCtxEmpty { font-size: 11px; color: var(--ms-text4); line-height: 1.7; }
+.talkChg { display: flex; gap: 7px; font-size: 11px; line-height: 1.6; }
+.talkChgTm { flex: 0 0 auto; color: var(--ms-text4); font-variant-numeric: tabular-nums; }
+.talkChgTx { min-width: 0; color: var(--ms-text2); }
+.talkOkText { color: var(--ms-success); }
+.talkWarnText { color: var(--ms-warn); }

@@ -1,0 +1,2197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>媒体工作台 · 顺畅流程原型 v2</title>
+<style>
+/* ==========================================================================
+   媒体工作台 v2 · 交互原型
+   目标：把「排期 → 写稿 → 过一眼 → 自动发」压缩成一条能一眼看懂的主线
+   设计语言：DSH 浅色 —— 浅灰画布 + 白卡 + 品牌蓝，细边框、轻投影
+   ========================================================================== */
+:root{
+  --canvas:#f4f6fa;
+  --card:#ffffff;
+  --sunken:#fbfcfe;
+  --ink:#1b2233;
+  --ink2:#5a6274;
+  --ink3:#8b93a5;
+  --ink4:#b3bac9;
+  --line:#e9edf4;
+  --line2:#dde3ee;
+  --brand:#4d6bfe;
+  --brand-2:#3f5beb;
+  --brand-soft:#eef1ff;
+  --ok:#12a05c;
+  --ok-soft:#e7f7ee;
+  --warn:#df8700;
+  --warn-soft:#fdf3e0;
+  --err:#e5484d;
+  --err-soft:#fdecec;
+  --violet:#7a5af8;
+  --violet-soft:#f1edff;
+  --r-s:6px; --r-m:9px; --r-l:12px; --r-xl:16px;
+  --sh1:0 1px 2px rgba(23,29,49,.05);
+  --sh2:0 6px 20px rgba(23,29,49,.08);
+  --sh3:0 18px 50px rgba(23,29,49,.18);
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font-family:var(--sans);color:var(--ink);background:var(--canvas);
+  font-size:13.5px;line-height:1.6;-webkit-font-smoothing:antialiased;
+  display:grid;grid-template-columns:214px minmax(0,1fr);height:100vh;overflow:hidden;
+}
+button{font-family:inherit;font-size:inherit;color:inherit;background:none;border:none;cursor:pointer}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:#d9dfea;border-radius:5px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:#c6cede;background-clip:content-box}
+svg.ic{width:16px;height:16px;flex:0 0 auto;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+
+/* ---------------------------------------------------------------- 侧栏 */
+.side{
+  background:#fff;border-right:1px solid var(--line);
+  display:flex;flex-direction:column;padding:16px 10px 12px;gap:2px;
+}
+.brand{display:flex;align-items:center;gap:9px;padding:2px 8px 16px}
+.brand .mark{
+  width:26px;height:26px;border-radius:8px;display:grid;place-items:center;
+  background:linear-gradient(145deg,#5b76ff,#3d55e0);color:#fff;
+  box-shadow:0 3px 8px rgba(77,107,254,.32);flex:0 0 auto;
+}
+.brand .mark svg{width:15px;height:15px;stroke-width:2}
+.brand .nm{font-size:13.5px;font-weight:650;letter-spacing:.2px}
+.brand .en{font-size:9.5px;color:var(--ink4);letter-spacing:1.3px;font-weight:600}
+.nav{display:flex;flex-direction:column;gap:1px}
+.navItem{
+  display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:var(--r-m);
+  color:var(--ink2);font-size:13px;text-align:left;width:100%;transition:background .14s,color .14s;
+}
+.navItem:hover{background:#f5f7fb;color:var(--ink)}
+.navItem.on{background:var(--brand-soft);color:var(--brand);font-weight:600}
+.navItem.on svg.ic{stroke:var(--brand)}
+.navItem .badge{
+  margin-left:auto;min-width:17px;height:17px;padding:0 5px;border-radius:9px;
+  background:var(--err);color:#fff;font-size:10.5px;font-weight:650;
+  display:grid;place-items:center;line-height:1;
+}
+.navItem .badge.soft{background:var(--warn-soft);color:var(--warn)}
+.navItem .badge.zero{background:#f1f4f9;color:var(--ink4)}
+.navSep{height:1px;background:var(--line);margin:9px 8px}
+.navLabel{font-size:10.5px;color:var(--ink4);letter-spacing:.9px;font-weight:650;padding:6px 10px 4px}
+.sideFoot{margin-top:auto;padding:10px 8px 2px;border-top:1px solid var(--line)}
+.autoPill{
+  display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--ink2);
+  padding:7px 8px;border-radius:var(--r-m);background:var(--sunken);border:1px solid var(--line);
+}
+.autoPill .live{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+.autoPill b{font-weight:650;color:var(--ink)}
+.autoPill span{color:var(--ink4);margin-left:auto;font-size:10.5px}
+
+/* ---------------------------------------------------------------- 主区 */
+.main{display:flex;flex-direction:column;min-width:0;height:100vh}
+.topbar{
+  height:52px;flex:0 0 auto;display:flex;align-items:center;gap:12px;
+  padding:0 20px;background:rgba(255,255,255,.82);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line);
+}
+.crumb{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--ink3)}
+.crumb b{color:var(--ink);font-weight:600;font-size:13.5px}
+.crumb .sl{color:var(--line2)}
+.topRight{margin-left:auto;display:flex;align-items:center;gap:9px}
+.dateChip{
+  display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);
+  padding:5px 10px;border-radius:20px;border:1px solid var(--line);background:#fff;
+}
+.dateChip svg{width:13px;height:13px;stroke:var(--ink3)}
+.runPill{
+  display:flex;align-items:center;gap:7px;font-size:12px;font-weight:550;
+  padding:5px 11px 5px 9px;border-radius:20px;border:1px solid var(--line2);
+  background:#fff;color:var(--ink2);transition:.15s;
+}
+.runPill:hover{border-color:var(--brand);color:var(--brand)}
+.runPill .n{
+  width:16px;height:16px;border-radius:50%;background:var(--brand);color:#fff;
+  font-size:10px;display:grid;place-items:center;font-weight:700;
+}
+.runPill.hot{background:var(--brand);color:#fff;border-color:var(--brand)}
+.runPill.hot .n{background:rgba(255,255,255,.24)}
+.me{width:26px;height:26px;border-radius:50%;background:linear-gradient(140deg,#8ea2ff,#4d6bfe);
+  color:#fff;font-size:11px;display:grid;place-items:center;font-weight:650}
+
+.scroll{flex:1;overflow-y:auto;overflow-x:hidden}
+.page{display:none;padding:22px 26px 40px;max-width:1320px;margin:0 auto;animation:fade .22s ease}
+.page.on{display:block}
+@keyframes fade{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+
+/* ---------------------------------------------------------------- 通用块 */
+.h1{font-size:21px;font-weight:680;letter-spacing:-.2px;line-height:1.4}
+.h1 em{font-style:normal;color:var(--brand)}
+.sub{font-size:12.5px;color:var(--ink3);margin-top:4px}
+.secHead{display:flex;align-items:baseline;gap:9px;margin:26px 0 11px}
+.secHead h2{font-size:14px;font-weight:650}
+.secHead .hint{font-size:11.5px;color:var(--ink4)}
+.secHead .right{margin-left:auto;font-size:12px;color:var(--ink3)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r-xl);box-shadow:var(--sh1)}
+.btn{
+  display:inline-flex;align-items:center;gap:5px;padding:5.5px 12px;border-radius:7px;
+  border:1px solid var(--line2);background:#fff;font-size:12.5px;color:var(--ink2);
+  font-weight:550;transition:.14s;white-space:nowrap;
+}
+.btn:hover{border-color:var(--ink4);color:var(--ink);background:#fff}
+.btn svg{width:13px;height:13px}
+.btn.primary{background:var(--brand);border-color:var(--brand);color:#fff;box-shadow:0 2px 8px rgba(77,107,254,.24)}
+.btn.primary:hover{background:var(--brand-2);border-color:var(--brand-2)}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--ink3);padding:4px 8px}
+.btn.ghost:hover{background:#f2f5fa;color:var(--ink)}
+.btn.danger{color:var(--err);border-color:#f6c9cb;background:#fff}
+.btn.danger:hover{background:var(--err-soft)}
+.btn.lg{padding:8px 16px;font-size:13px;border-radius:8px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.tag{
+  display:inline-flex;align-items:center;gap:4px;height:19px;padding:0 7px;border-radius:5px;
+  font-size:11px;font-weight:600;letter-spacing:.1px;white-space:nowrap;
+}
+.tag.ok{background:var(--ok-soft);color:var(--ok)}
+.tag.warn{background:var(--warn-soft);color:var(--warn)}
+.tag.err{background:var(--err-soft);color:var(--err)}
+.tag.info{background:var(--brand-soft);color:var(--brand)}
+.tag.idle{background:#f2f4f9;color:var(--ink3)}
+.tag .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+.pf{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ink3)}
+.pfDot{width:6px;height:6px;border-radius:2px;flex:0 0 auto}
+.pfDot.tt{background:#f04142}
+.pfDot.zh{background:#0d6efd}
+.pfDot.wx{background:#20b25b}
+.pfDot.xhs{background:#ff2e4d}
+.pfDot.dy{background:#161823}
+
+/* ---------------------------------------------------------------- 今日 */
+.hello{display:flex;align-items:flex-start;gap:16px;margin-bottom:18px}
+.hello .btn{margin-top:4px}
+.hello .right{margin-left:auto;display:flex;gap:8px;align-items:center;padding-top:4px}
+.statRow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.stat{padding:13px 15px 14px;border-radius:var(--r-l);background:#fff;border:1px solid var(--line);position:relative;overflow:hidden}
+.stat .k{font-size:11.5px;color:var(--ink3);display:flex;align-items:center;gap:5px}
+.stat .v{font-size:25px;font-weight:660;letter-spacing:-.6px;line-height:1.25;margin-top:3px;font-variant-numeric:tabular-nums}
+.stat .v em{font-style:normal;font-size:12.5px;color:var(--ink3);font-weight:500;margin-left:2px;letter-spacing:0}
+.stat .m{font-size:11.5px;color:var(--ink3);margin-top:2px}
+.stat.accent{background:linear-gradient(180deg,#f7f9ff,#fff);border-color:#dfe5ff}
+.stat.accent .v{color:var(--brand)}
+.stat.alert{background:linear-gradient(180deg,#fff8f8,#fff);border-color:#f8d9da}
+.stat.alert .v{color:var(--err)}
+.bar{height:4px;border-radius:3px;background:#eef1f7;overflow:hidden;margin-top:9px}
+.bar i{display:block;height:100%;border-radius:3px;background:var(--brand)}
+
+.two{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(0,1fr);gap:14px;align-items:start;margin-top:16px}
+
+/* 待办 */
+.todoCard{padding:4px 0 6px}
+.todoHead{display:flex;align-items:center;gap:8px;padding:11px 16px 9px}
+.todoHead h3{font-size:13px;font-weight:650}
+.todoHead .cnt{font-size:11px;color:var(--ink4)}
+.todoHead .btn{margin-left:auto}
+.todo{
+  display:grid;grid-template-columns:58px 3px minmax(0,1fr) auto;gap:11px;align-items:center;
+  padding:12px 16px;border-top:1px solid var(--line);transition:background .14s;
+}
+.todo:hover{background:var(--sunken)}
+.todo .when{text-align:right;line-height:1.3}
+.todo .when b{display:block;font-size:12px;font-weight:650;color:var(--ink2);font-variant-numeric:tabular-nums}
+.todo .when span{font-size:10.5px;color:var(--ink4);font-variant-numeric:tabular-nums}
+.todo .raid{width:3px;height:30px;border-radius:2px;background:var(--line2)}
+.todo.p-err .raid{background:var(--err)}
+.todo.p-warn .raid{background:var(--warn)}
+.todo.p-info .raid{background:var(--brand)}
+.todo.p-idle .raid{background:#cfd6e4}
+.todo .t{font-size:13px;font-weight:550;line-height:1.5}
+.todo .t small{font-weight:400;color:var(--ink3);font-size:11.5px;margin-left:6px}
+.todo .m{font-size:11.5px;color:var(--ink3);margin-top:1px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.todo .acts{display:flex;gap:6px;align-items:center}
+.todo.done .t{color:var(--ink3);text-decoration:line-through;text-decoration-color:#cfd6e4}
+.todoEmpty{padding:26px 16px;text-align:center;color:var(--ink3);font-size:12.5px;border-top:1px solid var(--line)}
+.todoEmpty b{color:var(--ok);display:block;font-size:13px;margin-bottom:3px}
+
+/* 右列：账号健康 */
+.healthRow{display:flex;align-items:center;gap:9px;padding:10px 14px;border-top:1px solid var(--line)}
+.healthRow:first-of-type{border-top:none}
+.healthRow .nm{font-size:12.5px;font-weight:550;line-height:1.4}
+.healthRow .mt{font-size:10.5px;color:var(--ink4)}
+.healthRow .rail{margin-left:auto;display:flex;align-items:center;gap:7px}
+.miniBar{width:52px;height:4px;border-radius:3px;background:#eef1f7;overflow:hidden}
+.miniBar i{display:block;height:100%;background:var(--brand);border-radius:3px}
+.miniBar i.warn{background:var(--warn)}
+.miniBar i.zero{background:#dfe4ee}
+.healthRow .num{font-size:11px;color:var(--ink3);font-variant-numeric:tabular-nums;min-width:32px;text-align:right}
+
+/* ---------------------------------------------------------------- 发布节奏 */
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 0 12px}
+.seg{display:inline-flex;background:#eef1f7;border-radius:8px;padding:2px}
+.seg button{padding:4px 13px;border-radius:6px;font-size:12px;color:var(--ink2);font-weight:550;transition:.14s}
+.seg button.on{background:#fff;color:var(--ink);box-shadow:var(--sh1)}
+.wkNav{display:flex;align-items:center;gap:2px;margin-left:2px}
+.wkNav .lb{font-size:12.5px;font-weight:600;padding:0 6px;font-variant-numeric:tabular-nums}
+.iconBtn{width:26px;height:26px;border-radius:6px;display:grid;place-items:center;color:var(--ink3);border:1px solid transparent}
+.iconBtn:hover{background:#fff;border-color:var(--line2);color:var(--ink)}
+.toolbar .grow{margin-left:auto}
+.filters{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.fChip{
+  display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:20px;
+  border:1px solid var(--line);background:#fff;font-size:11.5px;color:var(--ink2);transition:.14s;
+}
+.fChip:hover{border-color:var(--ink4)}
+.fChip.on{background:var(--ink);border-color:var(--ink);color:#fff}
+.fChip.on .pfDot{box-shadow:0 0 0 1.5px rgba(255,255,255,.5)}
+
+.wk{border:1px solid var(--line);border-radius:var(--r-xl);background:#fff;overflow:hidden;box-shadow:var(--sh1)}
+.wkHead,.wkRow{display:grid;grid-template-columns:158px repeat(7,minmax(0,1fr))}
+.wkHead{background:var(--sunken);border-bottom:1px solid var(--line)}
+.wkHead .cell{padding:8px 10px;font-size:11.5px;color:var(--ink3);display:flex;align-items:center;gap:5px;border-left:1px solid var(--line)}
+.wkHead .cell:first-child{border-left:none}
+.wkHead .cell b{color:var(--ink2);font-size:12px;font-weight:600}
+.wkHead .cell.today{background:var(--brand-soft)}
+.wkHead .cell.today b,.wkHead .cell.today span{color:var(--brand)}
+.wkHead .cell .d{font-variant-numeric:tabular-nums}
+.wkRow{border-top:1px solid var(--line)}
+.wkRow:first-of-type{border-top:none}
+.wkAcct{padding:9px 12px;border-left:none;display:flex;flex-direction:column;gap:3px;justify-content:center}
+.wkAcct .top{display:flex;align-items:center;gap:6px}
+.wkAcct .nm{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wkAcct .mt{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--ink4)}
+.wkAcct .mt .num{color:var(--ink3);font-variant-numeric:tabular-nums}
+.cell{
+  min-height:104px;border-left:1px solid var(--line);padding:6px;
+  display:flex;flex-direction:column;gap:5px;position:relative;transition:background .14s;
+}
+.cell.today{background:#fafbff}
+.cell:hover{background:#f7f9fd}
+.cell.today:hover{background:#f5f7ff}
+.cellAdd{
+  flex:1;min-height:44px;border:1px dashed var(--line2);border-radius:7px;
+  display:flex;align-items:center;justify-content:center;gap:4px;
+  color:var(--ink4);font-size:11.5px;opacity:0;transition:.15s;
+}
+.cell:hover .cellAdd{opacity:1;border-color:#c3cde4;color:var(--ink3)}
+.cellAdd:hover{background:#fff;border-color:var(--brand);color:var(--brand);border-style:solid}
+
+.pcard{
+  display:block;width:100%;text-align:left;position:relative;
+  border:1px solid var(--line);border-radius:7px;background:#fff;
+  padding:6px 7px 6px 11px;transition:.15s;overflow:hidden;
+}
+.pcard:hover{box-shadow:var(--sh2);transform:translateY(-1px);border-color:var(--line2)}
+.pcard::before{content:"";position:absolute;left:0;top:5px;bottom:5px;width:3px;border-radius:0 3px 3px 0;background:var(--line2)}
+.pcard.s-done::before{background:var(--ok)}
+.pcard.s-ready::before{background:var(--brand)}
+.pcard.s-review::before{background:var(--warn)}
+.pcard.s-bad::before{background:var(--err)}
+.pcard.s-empty{
+  border-style:dashed;background:#fcfdff;border-color:#d9e0ee;padding-left:9px;
+  display:flex;align-items:center;gap:5px;min-height:34px;color:var(--ink3);
+}
+.pcard.s-empty::before{display:none}
+.pcard.s-empty:hover{border-color:var(--brand);color:var(--brand);background:#f8faff;border-style:solid}
+.pc-time{font-size:10px;color:var(--ink4);font-variant-numeric:tabular-nums;letter-spacing:.2px;display:block}
+.pc-t{
+  font-size:11.5px;line-height:1.42;color:var(--ink);margin-top:1px;font-weight:550;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.pcard.s-done .pc-t{color:var(--ink2)}
+.pc-state{
+  margin-top:3px;font-size:10px;font-weight:600;display:inline-flex;align-items:center;gap:3px;
+}
+.pc-state.warn{color:var(--warn)}
+.pc-state.err{color:var(--err)}
+.pc-state.ok{color:var(--ok)}
+.pc-state.info{color:var(--brand)}
+.pc-empty{font-size:11.5px;font-weight:550}
+.wkFoot{display:flex;align-items:center;gap:14px;padding:9px 14px;border-top:1px solid var(--line);background:var(--sunken);font-size:11px;color:var(--ink3);flex-wrap:wrap}
+.lg{display:inline-flex;align-items:center;gap:5px}
+.lg i{width:6px;height:6px;border-radius:50%}
+.tip{margin-left:auto;color:var(--ink4)}
+
+/* ---------------------------------------------------------------- 内容库 */
+.tblHead,.trow{display:grid;grid-template-columns:minmax(0,1fr) 116px 190px 96px;gap:12px;align-items:center}
+.tblHead{padding:0 16px 8px;font-size:11px;color:var(--ink4);letter-spacing:.3px}
+.trow{padding:12px 16px;border-top:1px solid var(--line);transition:background .14s}
+.trow:hover{background:var(--sunken)}
+.trow .ti{font-size:13px;font-weight:550;line-height:1.45}
+.trow .tm{font-size:11px;color:var(--ink4);margin-top:2px;display:flex;gap:9px;align-items:center}
+.chips{display:flex;flex-wrap:wrap;gap:4px}
+.trow .acts{display:flex;gap:4px;justify-content:flex-end}
+.trow .acts .btn.ghost{color:var(--ink4)}
+.trow:hover .acts .btn.ghost{color:var(--ink2)}
+
+/* 空档条 */
+.slotBar{display:flex;gap:8px;flex-wrap:wrap;padding:13px 16px}
+.slotChip{
+  display:flex;align-items:center;gap:7px;padding:6px 11px;border:1px dashed var(--line2);
+  border-radius:9px;background:var(--sunken);font-size:12px;color:var(--ink2);transition:.15s;
+}
+.slotChip:hover{border-style:solid;border-color:var(--brand);color:var(--brand);background:#f8faff}
+.slotChip .w{font-size:10.5px;color:var(--ink4);font-variant-numeric:tabular-nums;transition:.15s}
+.slotChip:hover .w{color:var(--brand)}
+
+/* ---------------------------------------------------------------- 账号 */
+.acctGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
+.acct{padding:14px 15px}
+.acctTop{display:flex;align-items:center;gap:8px}
+.acctTop .nm{font-size:13.5px;font-weight:640}
+.acctTop .tag{margin-left:auto}
+.acctMeta{font-size:11.5px;color:var(--ink3);margin-top:3px}
+.rule{margin-top:11px;padding-top:10px;border-top:1px dashed var(--line2);display:flex;flex-direction:column;gap:5px}
+.ruleRow{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink2)}
+.ruleRow svg{width:13px;height:13px}
+.ruleRow.ok svg{stroke:var(--ok)}
+.ruleRow.bad svg{stroke:var(--err)}
+.ruleRow.bad{color:var(--err)}
+.ruleRes{margin-top:9px;font-size:11.5px;padding:7px 9px;border-radius:7px;background:var(--sunken);color:var(--ink2);border:1px solid var(--line)}
+.ruleRes.bad{background:var(--err-soft);border-color:#f8dada;color:#b3373b}
+.ruleRes b{font-weight:650}
+
+/* ---------------------------------------------------------------- 设计说明 */
+.noteLead{font-size:13px;color:var(--ink2);line-height:1.85;max-width:760px;margin-top:6px}
+.noteLead b{color:var(--ink)}
+.fix{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
+.fixCard{padding:14px 16px;border-radius:var(--r-l);background:#fff;border:1px solid var(--line)}
+.fixCard .no{font-size:10.5px;font-weight:700;color:var(--brand);letter-spacing:1px}
+.fixCard h4{font-size:13px;font-weight:650;margin:3px 0 8px}
+.fixCard .was{font-size:12px;color:var(--ink3);line-height:1.7;padding-left:10px;border-left:2px solid #e6eaf2}
+.fixCard .now{font-size:12px;color:var(--ink2);line-height:1.7;padding-left:10px;border-left:2px solid var(--brand);margin-top:8px}
+.fixCard .now b{color:var(--ink);font-weight:600}
+.mapTbl{width:100%;border-collapse:collapse;margin-top:8px;font-size:12px}
+.mapTbl th,.mapTbl td{text-align:left;padding:7px 10px;border-top:1px solid var(--line)}
+.mapTbl th{font-size:11px;color:var(--ink4);font-weight:600;border-top:none}
+.mapTbl td:first-child{color:var(--ink3);font-family:var(--mono);font-size:11px}
+.mapTbl td b{font-weight:600}
+
+/* ================================================================ 对话（核心） */
+#p-talk{padding:0;height:100%}
+#p-talk.on{display:grid;grid-template-columns:250px minmax(0,1fr) 268px}
+.talkLeft{display:flex;flex-direction:column;background:#fff;border-right:1px solid var(--line);min-height:0}
+.tlHead{padding:12px 12px 8px;flex:0 0 auto}
+.tlTop{display:flex;align-items:center;gap:7px;margin-bottom:9px}
+.tlTop h2{font-size:13px;font-weight:660}
+.tlTop .btn{margin-left:auto;padding:4px 9px;font-size:12px}
+.tlTabs{display:flex;gap:2px;background:#eef1f7;border-radius:7px;padding:2px}
+.tlTabs button{flex:1;padding:4px 0;border-radius:5px;font-size:12px;color:var(--ink2);font-weight:550}
+.tlTabs button.on{background:#fff;color:var(--ink);box-shadow:var(--sh1)}
+.tlScroll{flex:1;overflow-y:auto;padding:4px 0 10px;min-height:0}
+.tlGroup{font-size:10.5px;color:var(--ink4);font-weight:650;letter-spacing:.6px;padding:9px 14px 4px}
+.thread{
+  display:grid;grid-template-columns:28px minmax(0,1fr);gap:9px;align-items:start;
+  padding:8px 12px;cursor:pointer;border-left:2px solid transparent;transition:background .14s;
+}
+.thread:hover{background:#f8fafd}
+.thread.on{background:#f3f6ff;border-left-color:var(--brand)}
+.thread .av{
+  width:28px;height:28px;border-radius:8px;display:grid;place-items:center;
+  font-size:10.5px;font-weight:700;color:#fff;letter-spacing:.2px;
+}
+.thread .nm{font-size:12.5px;font-weight:600;display:flex;align-items:center;gap:5px;line-height:1.4}
+.thread .nm .t{font-size:9.5px;color:var(--ink4);font-weight:500;margin-left:auto;white-space:nowrap}
+.thread .last{font-size:11px;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.thread .dotNew{width:5px;height:5px;border-radius:50%;background:var(--err);flex:0 0 auto}
+
+.talkMain{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--canvas)}
+.talkHead{
+  height:48px;flex:0 0 auto;display:flex;align-items:center;gap:9px;padding:0 20px;
+  border-bottom:1px solid var(--line);background:rgba(255,255,255,.86);backdrop-filter:blur(8px);
+}
+.talkHead .av{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;font-size:10px;font-weight:700;color:#fff}
+.talkHead .nm{font-size:13px;font-weight:650}
+.talkHead .mt{font-size:11px;color:var(--ink3)}
+.talkHead .right{margin-left:auto;display:flex;gap:6px}
+.msgs{flex:1;overflow-y:auto;padding:16px 22px 10px;min-height:0;display:flex;flex-direction:column;gap:13px}
+.daySep{display:flex;align-items:center;gap:10px;font-size:10.5px;color:var(--ink4);margin:4px 0 2px;flex:0 0 auto}
+.daySep::before,.daySep::after{content:"";height:1px;background:var(--line);flex:1}
+.msg{display:flex;gap:9px;max-width:782px;width:100%;flex:0 0 auto}
+.msg.mine{align-self:flex-end;flex-direction:row-reverse;max-width:640px}
+.msg .av{width:26px;height:26px;border-radius:7px;flex:0 0 auto;display:grid;place-items:center;font-size:10px;font-weight:700;color:#fff;margin-top:2px}
+.msg .body{min-width:0;flex:1;min-height:0}
+.msg.mine .body{display:flex;flex-direction:column;align-items:flex-end}
+.bubble{
+  display:inline-block;max-width:100%;padding:8px 12px;border-radius:11px;
+  font-size:13px;line-height:1.75;background:#fff;border:1px solid var(--line);
+}
+.msg.mine .bubble{background:var(--brand);border-color:var(--brand);color:#fff;border-bottom-right-radius:4px}
+.msg.ai .bubble{border-bottom-left-radius:4px}
+.bubble b{font-weight:650}
+.bubble .hl{background:linear-gradient(transparent 62%,rgba(77,107,254,.16) 0);padding:0 1px}
+.msgFoot{font-size:10.5px;color:var(--ink4);margin-top:4px;display:flex;align-items:center;gap:8px}
+.msg.mine .msgFoot{justify-content:flex-end}
+.msgFoot .a{cursor:pointer;opacity:0;transition:.14s}
+.msg:hover .msgFoot .a{opacity:1}
+.msgFoot .a:hover{color:var(--brand)}
+
+/* 提案卡 */
+.kcard{border:1px solid var(--line2);border-radius:11px;background:#fff;overflow:hidden;margin-top:7px;box-shadow:var(--sh1)}
+.kHead{display:flex;align-items:center;gap:7px;padding:9px 12px;background:var(--sunken);border-bottom:1px solid var(--line)}
+.kHead .kt{font-size:12px;font-weight:650}
+.kHead .tag{margin-left:auto}
+.kBody{padding:2px 0}
+.prow{display:grid;grid-template-columns:17px 78px minmax(0,1fr);gap:9px;align-items:center;padding:7px 12px;border-top:1px solid var(--line);font-size:12px;cursor:pointer}
+.prow:first-child{border-top:none}
+.prow:hover{background:#fafbfe}
+.prow .ck{
+  width:15px;height:15px;border-radius:4px;border:1.5px solid var(--line3,#d5dce9);
+  border:1.5px solid #d5dce9;display:grid;place-items:center;transition:.14s;
+}
+.prow .ck svg{width:9px;height:9px;stroke:#fff;opacity:0;stroke-width:3}
+.prow.on .ck{background:var(--brand);border-color:var(--brand)}
+.prow.on .ck svg{opacity:1}
+.prow .pw{font-size:11px;color:var(--ink3);font-variant-numeric:tabular-nums;line-height:1.4}
+.prow .pw b{display:block;color:var(--ink2);font-weight:600;font-size:11.5px}
+.prow .pt2{font-size:12px;line-height:1.45;color:var(--ink);display:flex;align-items:center;gap:6px;min-width:0}
+.prow .pt2 span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kFoot{display:flex;align-items:center;gap:6px;padding:9px 12px;border-top:1px solid var(--line);background:var(--sunken);flex-wrap:wrap}
+.kFoot .sum{font-size:11px;color:var(--ink3);margin-right:auto}
+.kFoot .sum b{color:var(--ink2);font-weight:600}
+.eta{font-size:10.5px;color:var(--ink4)}
+
+/* 数据卡 */
+.bars{display:flex;align-items:flex-end;gap:7px;height:88px;padding:12px 14px 0}
+.bars .b{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end}
+.bars .b i{display:block;width:100%;max-width:26px;border-radius:4px 4px 0 0;background:#dde4f5;transition:.3s}
+.bars .b.dim i{background:#e9edf7}
+.bars .b.hi i{background:var(--brand)}
+.bars .b u{font-size:9.5px;color:var(--ink4);text-decoration:none;font-variant-numeric:tabular-nums}
+.barFoot{display:flex;align-items:center;gap:8px;padding:8px 14px 11px;font-size:11px;color:var(--ink3)}
+.barFoot .num{font-variant-numeric:tabular-nums}
+.numRow{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);border-top:1px solid var(--line)}
+.numRow div{background:#fff;padding:9px 12px}
+.numRow .k{font-size:10.5px;color:var(--ink4)}
+.numRow .v{font-size:15px;font-weight:660;letter-spacing:-.3px;font-variant-numeric:tabular-nums;margin-top:1px}
+.numRow .v em{font-style:normal;font-size:10.5px;color:var(--ink4);font-weight:500;margin-left:2px}
+.numRow .v.dn{color:var(--err)}
+
+/* 策略卡 */
+.strow{display:grid;grid-template-columns:74px minmax(0,1fr);gap:9px;padding:8px 12px;border-top:1px solid var(--line);font-size:12px;align-items:center}
+.strow:first-child{border-top:none}
+.strow .sk{font-size:11px;color:var(--ink4)}
+.strow .sv{color:var(--ink);display:flex;align-items:center;gap:7px}
+.strow .sv .old{color:var(--ink4);text-decoration:line-through;text-decoration-color:#cfd6e4}
+.strow .sv .new{font-weight:650;color:var(--brand)}
+.strow .sv .arr{color:var(--ink4);font-size:11px}
+.strow .sv .why{font-size:10.5px;color:var(--ink3);margin-left:auto}
+
+/* 对话内执行卡 */
+.runCard{border:1px solid var(--line2);border-radius:11px;background:#fff;overflow:hidden;margin-top:7px}
+.runTop{display:flex;align-items:center;gap:7px;padding:9px 12px;background:var(--sunken);border-bottom:1px solid var(--line);font-size:12px}
+.runTop b{font-weight:650}
+.runSteps{padding:6px 12px 9px}
+.rstep{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:8px;padding:3px 0;font-size:11.5px;align-items:center;position:relative}
+.rstep .d{width:13px;height:13px;border-radius:50%;border:1.5px solid var(--line2);display:grid;place-items:center}
+.rstep .d svg{width:8px;height:8px;stroke:#fff;opacity:0;stroke-width:3}
+.rstep.ok .d{background:var(--ok);border-color:var(--ok)}
+.rstep.ok .d svg{opacity:1}
+.rstep.bad .d{background:var(--err);border-color:var(--err)}
+.rstep.bad .d::after{content:"";width:6px;height:1.4px;background:#fff;position:absolute;}
+.rstep .t{color:var(--ink2)}
+.rstep.ok .t{color:var(--ink3)}
+.rstep.bad .t{color:var(--err);font-weight:600}
+.rstep .rt{font-size:10px;color:var(--ink4);font-variant-numeric:tabular-nums}
+.runMsg{padding:0 12px 11px}
+
+/* 回执 */
+.receipt{display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:9px;background:var(--ok-soft);border:1px solid #ccebdb;font-size:12px;color:#0d7a46;margin-top:7px}
+.receipt b{font-weight:650}
+.receipt .btn{margin-left:auto;padding:3px 9px;font-size:11.5px;background:#fff;border-color:#bfe6d2;color:#0d7a46}
+
+/* 输入区 */
+.composer{flex:0 0 auto;border-top:1px solid var(--line);background:#fff;padding:9px 18px 11px}
+.qChips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
+.qChip{
+  display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:20px;
+  border:1px solid var(--line);background:#fff;font-size:11.5px;color:var(--ink2);transition:.14s;
+}
+.qChip:hover{border-color:var(--brand);color:var(--brand);background:#f8faff}
+.inputRow{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--line2);border-radius:12px;padding:6px 6px 6px 11px;transition:.15s;background:#fff}
+.inputRow:focus-within{border-color:var(--brand);box-shadow:0 0 0 3px rgba(77,107,254,.1)}
+.inputRow textarea{
+  flex:1;border:none;outline:none;resize:none;font-family:inherit;font-size:13px;line-height:1.6;
+  color:var(--ink);background:transparent;max-height:88px;padding:3px 0;
+}
+.inputRow textarea::placeholder{color:var(--ink4)}
+.sendBtn{width:29px;height:29px;border-radius:8px;background:var(--brand);color:#fff;display:grid;place-items:center;flex:0 0 auto;transition:.14s}
+.sendBtn:hover{background:var(--brand-2)}
+.sendBtn:disabled{background:#dbe0ec;cursor:not-allowed}
+.sendBtn svg{width:14px;height:14px;stroke-width:2}
+.inputHint{display:flex;align-items:center;gap:10px;font-size:10.5px;color:var(--ink4);margin-top:5px;padding-left:2px}
+.inputHint .kbd{border:1px solid var(--line2);border-bottom-width:2px;border-radius:4px;padding:0 3px;font-size:9.5px;font-family:var(--mono)}
+
+/* 右：上下文 */
+.talkCtx{border-left:1px solid var(--line);background:#fff;padding:13px 13px 20px;overflow-y:auto;min-height:0}
+.ctxSec{margin-bottom:15px}
+.ctxT{font-size:10.5px;color:var(--ink4);font-weight:650;letter-spacing:.6px;margin-bottom:7px;display:flex;align-items:center;gap:5px}
+.ctxT .btn{margin-left:auto;padding:1px 6px;font-size:10.5px}
+.ctxCard{border:1px solid var(--line);border-radius:10px;padding:10px 11px;background:var(--sunken)}
+.ctxAcct{display:flex;align-items:center;gap:7px;margin-bottom:8px}
+.ctxAcct .av{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;font-size:10px;font-weight:700;color:#fff}
+.ctxAcct .nm{font-size:12.5px;font-weight:640;line-height:1.35}
+.ctxAcct .mt{font-size:10.5px;color:var(--ink4)}
+.ctxRow{display:flex;align-items:center;font-size:11.5px;color:var(--ink3);padding:2.5px 0}
+.ctxRow span:last-child{margin-left:auto;color:var(--ink2);font-weight:550;font-variant-numeric:tabular-nums}
+.ctxRow span:last-child.ok{color:var(--ok)}
+.ctxRow span:last-child.bad{color:var(--err)}
+.ctxBar{height:4px;border-radius:3px;background:#e9eef7;overflow:hidden;margin:7px 0 8px}
+.ctxBar i{display:block;height:100%;background:var(--brand);border-radius:3px}
+.chg{display:flex;gap:7px;padding:6px 0;border-top:1px dashed var(--line2);font-size:11.5px;line-height:1.5;color:var(--ink2)}
+.chg:first-of-type{border-top:none}
+.chg .tm{font-size:10px;color:var(--ink4);flex:0 0 auto;width:34px;padding-top:1px;font-variant-numeric:tabular-nums}
+.chg .ct b{font-weight:600;color:var(--ink)}
+.chg .ct i{font-style:normal;color:var(--iv4,var(--ink4))}
+.ctxEmpty{font-size:11px;color:var(--ink4);padding:2px 0}
+
+/* 记录视图 */
+.recList{padding:2px 0 10px}
+.rec{display:grid;grid-template-columns:34px 44px minmax(0,1fr);gap:7px;padding:7px 14px;font-size:11.5px;line-height:1.5;color:var(--ink2)}
+.rec:hover{background:#f8fafd}
+.rec .tm{font-size:10px;color:var(--ink4);font-variant-numeric:tabular-nums;padding-top:2px}
+.rec .tag{height:17px;font-size:9.5px;padding:0 5px;justify-self:start;margin-top:1px}
+.rec .rt b{font-weight:600;color:var(--ink)}
+.recF{display:flex;gap:4px;flex-wrap:wrap;padding:6px 12px 2px}
+.recF button{font-size:10.5px;padding:2px 7px;border-radius:20px;border:1px solid var(--line);background:#fff;color:var(--ink3)}
+.recF button.on{background:var(--ink);border-color:var(--ink);color:#fff}
+
+.scrim{position:fixed;inset:0;background:rgba(20,26,42,.28);opacity:0;pointer-events:none;transition:opacity .22s;z-index:40}
+.scrim.on{opacity:1;pointer-events:auto}
+.drawer{
+  position:fixed;top:0;right:0;bottom:0;width:396px;background:#fff;z-index:41;
+  transform:translateX(100%);transition:transform .28s cubic-bezier(.32,.72,0,1);
+  display:flex;flex-direction:column;box-shadow:var(--sh3);border-left:1px solid var(--line);
+}
+.drawer.on{transform:none}
+.drHead{padding:15px 16px 13px;border-bottom:1px solid var(--line);display:flex;align-items:flex-start;gap:10px}
+.drHead .kicker{font-size:10.5px;color:var(--ink4);letter-spacing:.4px;font-weight:600}
+.drHead h3{font-size:14px;font-weight:660;margin-top:2px;line-height:1.45}
+.drHead .x{margin-left:auto;width:26px;height:26px;border-radius:7px;display:grid;place-items:center;color:var(--ink3)}
+.drHead .x:hover{background:#f3f5fa;color:var(--ink)}
+.drBody{flex:1;overflow-y:auto;padding:14px 16px}
+.drTarget{display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:9px;background:var(--sunken);border:1px solid var(--line);font-size:11.5px;color:var(--ink2)}
+.drTarget b{font-weight:600;color:var(--ink)}
+.progWrap{margin:15px 0 4px;display:flex;align-items:center;gap:9px}
+.prog{flex:1;height:5px;border-radius:4px;background:#eef1f7;overflow:hidden}
+.prog i{display:block;height:100%;width:0;border-radius:4px;background:var(--brand);transition:width .5s ease}
+.prog i.bad{background:var(--err)}
+.progTxt{font-size:11px;color:var(--ink3);font-variant-numeric:tabular-nums;min-width:30px;text-align:right}
+.steps{margin-top:14px;position:relative}
+.stepRow{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:10px;padding:7px 0;align-items:flex-start;position:relative}
+.stepRow .dot{
+  width:16px;height:16px;border-radius:50%;border:1.5px solid var(--line2);background:#fff;
+  display:grid;place-items:center;margin-top:1px;position:relative;z-index:1;transition:.2s;
+}
+.stepRow .dot svg{width:9px;height:9px;stroke:#fff;opacity:0;stroke-width:2.6}
+.stepRow .t{font-size:12.5px;color:var(--ink3);line-height:1.55;transition:color .2s}
+.stepRow .m{font-size:10.5px;color:var(--ink4);margin-top:1px}
+.stepRow .rt{font-size:10.5px;color:var(--ink4);font-variant-numeric:tabular-nums;padding-top:2px}
+.stepRow::before{content:"";position:absolute;left:7.5px;top:19px;bottom:-9px;width:1px;background:var(--line2)}
+.stepRow:last-child::before{display:none}
+.stepRow.act .dot{border-color:var(--brand);box-shadow:0 0 0 3px var(--brand-soft)}
+.stepRow.act .t{color:var(--ink);font-weight:550}
+.stepRow.ok .dot{background:var(--ok);border-color:var(--ok)}
+.stepRow.ok .dot svg{opacity:1}
+.stepRow.ok .t{color:var(--ink2)}
+.stepRow.bad .dot{background:var(--err);border-color:var(--err)}
+.stepRow.bad .dot::after{content:"";width:7px;height:1.5px;background:#fff;position:absolute}
+.stepRow.bad .t{color:var(--err);font-weight:600}
+.spin{width:8px;height:8px;border:1.5px solid var(--brand);border-top-color:transparent;border-radius:50%;animation:sp .7s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.drNote{margin-top:14px;padding:10px 11px;border-radius:9px;font-size:11.5px;line-height:1.7;background:var(--err-soft);border:1px solid #f8d9da;color:#a83b3f}
+.drNote b{font-weight:650}
+.drNote.ok{background:var(--ok-soft);border-color:#cdeedd;color:#0d7d48}
+.drFoot{padding:12px 16px;border-top:1px solid var(--line);display:flex;gap:7px;flex-wrap:wrap;background:var(--sunken)}
+.drFoot .btn{flex:1;justify-content:center}
+.drFoot .grow{flex:1 0 100%}
+
+/* ---------------------------------------------------------------- 浮层小卡 */
+.pop{
+  position:fixed;z-index:60;width:284px;background:#fff;border:1px solid var(--line2);
+  border-radius:var(--r-l);box-shadow:var(--sh3);padding:13px;
+  opacity:0;transform:translateY(-4px) scale(.99);pointer-events:none;transition:.15s;
+}
+.pop.on{opacity:1;transform:none;pointer-events:auto}
+.pop .ph{display:flex;align-items:center;gap:6px;margin-bottom:9px}
+.pop .ph .when{font-size:12px;font-weight:650;font-variant-numeric:tabular-nums}
+.pop .ph .tag{margin-left:auto}
+.pop .pt{font-size:12.5px;font-weight:600;line-height:1.45;margin-bottom:8px}
+.pop label{display:block;font-size:10.5px;color:var(--ink4);font-weight:600;letter-spacing:.3px;margin-bottom:4px}
+.pop input{
+  width:100%;padding:6px 9px;border:1px solid var(--line2);border-radius:7px;font-size:12.5px;
+  font-family:inherit;color:var(--ink);outline:none;transition:.14s;background:#fff;
+}
+.pop input:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(77,107,254,.1)}
+.pop input::placeholder{color:var(--ink4)}
+.pop .hintRow{display:flex;gap:5px;margin-top:7px;flex-wrap:wrap}
+.pop .hintRow button{font-size:11px;padding:3px 8px;border-radius:6px;background:#f3f5fa;color:var(--ink2)}
+.pop .hintRow button:hover{background:var(--brand-soft);color:var(--brand)}
+.pop .acts{display:flex;gap:6px;margin-top:11px}
+.pop .acts .btn{flex:1;justify-content:center;padding:6px 0}
+.pop .divider{height:1px;background:var(--line);margin:10px 0}
+.pop .kv{display:flex;font-size:11.5px;color:var(--ink3);padding:2px 0}
+.pop .kv span:last-child{margin-left:auto;color:var(--ink2);font-weight:550}
+.pop .rowAct{display:flex;align-items:center;gap:7px;width:100%;padding:6px 7px;border-radius:7px;font-size:12px;color:var(--ink2);text-align:left}
+.pop .rowAct:hover{background:#f5f7fb;color:var(--ink)}
+.pop .rowAct.danger{color:var(--err)}
+.pop .rowAct.danger:hover{background:var(--err-soft)}
+.pop .rowAct svg{width:13px;height:13px;stroke:var(--ink3)}
+.pop .rowAct.danger svg{stroke:var(--err)}
+
+/* toast */
+.toast{
+  position:fixed;left:50%;bottom:26px;transform:translate(-50%,14px);z-index:70;
+  background:#23293c;color:#fff;padding:9px 15px;border-radius:9px;font-size:12.5px;
+  box-shadow:var(--sh3);opacity:0;pointer-events:none;transition:.24s;display:flex;align-items:center;gap:8px;
+}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+.toast svg{width:14px;height:14px;stroke:#7ee0a9}
+</style>
+</head>
+<body>
+
+<!-- icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
+  <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2.5"/><path d="M8 3v4M16 3v4M3 10h18"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
+  <symbol id="i-img" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-6 6"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 2.6 14H2.5a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 7a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 10 2.6V2.5a2 2 0 1 1 4 0v.1A1.6 1.6 0 0 0 17 4.6a1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1h.1a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.4 1z"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M18.5 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5l12 7.5-12 7.5z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L4.5 13H11l-1 9 8.5-11H12z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.5 9.5 0 0 1-3.9-.8L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4z"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M21.5 2.5L11 13M21.5 2.5l-6.8 19-3.7-8.3-8.3-3.7z"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 8v4.5l3 1.8"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></symbol>
+</svg>
+
+<!-- ============================ 侧栏 ============================ -->
+<aside class="side">
+  <div class="brand">
+    <div class="mark"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg></div>
+    <div>
+      <div class="nm">媒体工作台</div>
+      <div class="en">MEDIA STUDIO</div>
+    </div>
+  </div>
+
+  <nav class="nav">
+    <button class="navItem on" data-go="talk">
+      <svg class="ic"><use href="#i-chat"/></svg>对话
+    </button>
+    <button class="navItem" data-go="today">
+      <svg class="ic"><use href="#i-sun"/></svg>今日<span class="badge">3</span>
+    </button>
+    <button class="navItem" data-go="rhythm">
+      <svg class="ic"><use href="#i-cal"/></svg>发布节奏
+    </button>
+    <button class="navItem" data-go="content">
+      <svg class="ic"><use href="#i-doc"/></svg>内容库
+    </button>
+    <button class="navItem" data-go="assets">
+      <svg class="ic"><use href="#i-img"/></svg>素材库
+    </button>
+    <button class="navItem" data-go="accounts">
+      <svg class="ic"><use href="#i-user"/></svg>账号
+    </button>
+    <div class="navSep"></div>
+    <div class="navLabel">原型</div>
+    <button class="navItem" data-go="notes">
+      <svg class="ic"><use href="#i-book"/></svg>设计说明
+    </button>
+  </nav>
+
+  <div class="sideFoot">
+    <div class="autoPill">
+      <span class="live"></span>
+      <b>自动发布</b>运行中
+      <span>下次 20:00</span>
+    </div>
+  </div>
+</aside>
+
+<!-- ============================ 主区 ============================ -->
+<main class="main">
+  <header class="topbar">
+    <div class="crumb">
+      <span>媒体工作台</span><span class="sl">/</span><b id="crumbName">对话</b>
+    </div>
+    <div class="topRight">
+      <button class="dateChip"><svg class="ic"><use href="#i-cal"/></svg>11 月 10 日 · 周二</button>
+      <button class="runPill" id="runPill" onclick="openRunLast()">
+        <span class="n" id="runCount" style="display:none">0</span>发布任务
+      </button>
+      <div class="me">周</div>
+    </div>
+  </header>
+
+  <div class="scroll">
+
+    <!-- ======================================================= 对话（核心） -->
+    <section class="page on" id="p-talk">
+      <aside class="talkLeft">
+        <div class="tlHead">
+          <div class="tlTop">
+            <h2>对话</h2>
+            <button class="btn primary" onclick="toast('已新建对话，选一个账号开始')">
+              <svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg>新对话
+            </button>
+          </div>
+          <div class="tlTabs" id="tlTabs">
+            <button class="on" data-ltab="threads">按账号</button>
+            <button data-ltab="records">全部记录</button>
+          </div>
+        </div>
+        <div class="tlScroll" id="tlScroll"></div>
+      </aside>
+
+      <div class="talkMain">
+        <div class="talkHead" id="talkHead"></div>
+        <div class="msgs" id="msgs"></div>
+        <div class="composer">
+          <div class="qChips" id="qChips"></div>
+          <div class="inputRow">
+            <textarea id="ta" rows="1" placeholder="说一句要它做的事，比如：这周头条排 5 篇，晚上 8 点左右"></textarea>
+            <button class="sendBtn" id="sendBtn" title="发送">
+              <svg class="ic"><use href="#i-send"/></svg>
+            </button>
+          </div>
+          <div class="inputHint">
+            <span><span class="kbd">Enter</span> 发送 · <span class="kbd">Shift</span>+<span class="kbd">Enter</span> 换行</span>
+            <span>切换账号即切换对话，上下文不串</span>
+          </div>
+        </div>
+      </div>
+
+      <aside class="talkCtx" id="talkCtx"></aside>
+    </section>
+
+    <!-- ======================================================= 今日 -->
+    <section class="page" id="p-today">
+      <div class="hello">
+        <div>
+          <h1 class="h1">早上好，今天有 <em>3 件事</em></h1>
+          <p class="sub">11 月 10 日 周二 · 本周已发 2 篇，还差 3 篇 · 21:30 之后全部自动跑</p>
+        </div>
+        <div class="right">
+          <button class="btn" onclick="toast('已按本周目标补 2 条空档')"><svg class="ic"><use href="#i-bolt"/></svg>补齐本周</button>
+          <button class="btn primary" onclick="go('rhythm')">打开发布节奏<svg class="ic"><use href="#i-arrow"/></svg></button>
+        </div>
+      </div>
+
+      <div class="statRow">
+        <div class="stat accent">
+          <div class="k"><svg class="ic" style="width:13px;height:13px"><use href="#i-clock"/></svg>今晚要发</div>
+          <div class="v">2 <em>条</em></div>
+          <div class="m">20:00 头条 · 21:30 知乎</div>
+        </div>
+        <div class="stat alert">
+          <div class="k"><svg class="ic" style="width:13px;height:13px"><use href="#i-bolt"/></svg>需要你</div>
+          <div class="v">3 <em>件</em></div>
+          <div class="m">1 个登录 · 1 次过稿 · 1 个空档</div>
+        </div>
+        <div class="stat">
+          <div class="k">本周进度</div>
+          <div class="v">2<em>/ 5 篇</em></div>
+          <div class="bar"><i style="width:40%"></i></div>
+          <div class="m" style="margin-top:6px">头条号 · 还差 3 篇</div>
+        </div>
+      </div>
+
+      <div class="two">
+        <!-- 待办 -->
+        <div class="card todoCard">
+          <div class="todoHead">
+            <h3>按顺序处理就行</h3>
+            <span class="cnt">只有第 1 件必须先做</span>
+            <button class="btn ghost" onclick="toast('已忽略本轮提醒')">全部忽略</button>
+          </div>
+
+          <div class="todo p-err">
+            <div class="when"><b>11-11</b><span>20:30</span></div>
+            <div class="raid"></div>
+            <div>
+              <div class="t">微信公众号登录过期，那篇会发不出去<small>影响 1 篇</small></div>
+              <div class="m">芳华数码 · 《双十一之后，这 3 类数码别急着买》已批准 · 距定时还有 1 天</div>
+            </div>
+            <div class="acts">
+              <button class="btn danger" onclick="openRun('wechat','fail')">重新登录</button>
+            </div>
+          </div>
+
+          <div class="todo p-warn">
+            <div class="when"><b>今天</b><span>21:30</span></div>
+            <div class="raid"></div>
+            <div>
+              <div class="t">《手机拍月亮为什么总是糊》等你过一眼<small>约 1 分钟</small></div>
+              <div class="m">知乎专栏 · 周琪洁的数码笔记 · 1860 字 · 封面已就绪</div>
+            </div>
+            <div class="acts">
+              <button class="btn" onclick="go('content')">看看</button>
+              <button class="btn primary" onclick="openRun('zhihu','ok')">通过并发布</button>
+            </div>
+          </div>
+
+          <div class="todo p-idle">
+            <div class="when"><b>今天</b><span>20:00</span></div>
+            <div class="raid"></div>
+            <div>
+              <div class="t">头条 20:00 还是空档，到点不会发东西</div>
+              <div class="m">数码测评君 · 本周目标 5 篇，已发 2 篇</div>
+            </div>
+            <div class="acts">
+              <button class="btn primary" onclick="openComposerFor('今天 20:00','数码测评君',this)">
+                <svg class="ic"><use href="#i-plus"/></svg>排这篇
+              </button>
+            </div>
+          </div>
+
+          <div class="todo p-info done">
+            <div class="when"><b>今天</b><span>12:30</span></div>
+            <div class="raid"></div>
+            <div>
+              <div class="t">小红书《桌面改造｜300 元搞定》已发出</div>
+              <div class="m">阿琪的桌面 · 12:30 自动发布成功 · <a href="#" onclick="return false" style="color:var(--brand)">查看链接</a></div>
+            </div>
+            <div class="acts"><span class="tag ok"><span class="d"></span>已完成</span></div>
+          </div>
+
+          <div class="todoEmpty" style="display:none"><b>今天的都处理完了</b>剩下的交给自动发布，明天 08:00 会再提醒你</div>
+        </div>
+
+        <!-- 右：账号健康 -->
+        <div class="card">
+          <div class="todoHead" style="padding-bottom:10px">
+            <h3>账号</h3>
+            <span class="cnt">本周目标完成度</span>
+            <button class="btn ghost" onclick="go('accounts')">管理</button>
+          </div>
+          <div class="healthRow">
+            <span class="pfDot tt"></span>
+            <div><div class="nm">数码测评君</div><div class="mt">今日头条 · 每天 20:00</div></div>
+            <div class="rail"><div class="miniBar"><i style="width:40%"></i></div><span class="num">2/5</span></div>
+          </div>
+          <div class="healthRow">
+            <span class="pfDot zh"></span>
+            <div><div class="nm">周琪洁的数码笔记</div><div class="mt">知乎专栏 · 每天 21:30</div></div>
+            <div class="rail"><div class="miniBar"><i style="width:25%"></i></div><span class="num">1/4</span></div>
+          </div>
+          <div class="healthRow">
+            <span class="pfDot wx"></span>
+            <div><div class="nm">芳华数码</div><div class="mt" style="color:var(--err)">微信公众号 · 登录已过期</div></div>
+            <div class="rail"><div class="miniBar"><i class="warn" style="width:0%"></i></div><span class="num">0/2</span></div>
+          </div>
+          <div class="healthRow">
+            <span class="pfDot xhs"></span>
+            <div><div class="nm">阿琪的桌面</div><div class="mt">小红书 · 每天 12:30</div></div>
+            <div class="rail"><div class="miniBar"><i style="width:17%"></i></div><span class="num">1/6</span></div>
+          </div>
+          <div class="healthRow">
+            <span class="pfDot dy"></span>
+            <div><div class="nm">数码碎片</div><div class="mt">抖音 · 每天 18:00</div></div>
+            <div class="rail"><div class="miniBar"><i class="zero" style="width:0%"></i></div><span class="num">0/3</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="secHead">
+        <h2>本周还有 4 个空档</h2>
+        <span class="hint">点一下就地排上，不用去发布节奏里翻</span>
+        <span class="right"><a href="#" onclick="go('rhythm');return false" style="color:var(--brand)">看完整节奏 →</a></span>
+      </div>
+      <div class="card">
+        <div class="slotBar">
+          <button class="slotChip" onclick="openComposerFor('今天 20:00','数码测评君',this)">
+            <svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg><span class="w">今天</span>20:00 · 头条
+          </button>
+          <button class="slotChip" onclick="openComposerFor('11-12 21:30','周琪洁的数码笔记',this)">
+            <svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg><span class="w">周四 11-12</span>21:30 · 知乎
+          </button>
+          <button class="slotChip" onclick="openComposerFor('11-12 12:30','阿琪的桌面',this)">
+            <svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg><span class="w">周四 11-12</span>12:30 · 小红书
+          </button>
+          <button class="slotChip" onclick="openComposerFor('11-12 18:00','数码碎片',this)">
+            <svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg><span class="w">周四 11-12</span>18:00 · 抖音
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================= 发布节奏 -->
+    <section class="page" id="p-rhythm">
+      <div style="display:flex;align-items:flex-end;gap:14px">
+        <div>
+          <h1 class="h1">发布节奏</h1>
+          <p class="sub">空格子就是可以加档期的地方 —— 任何一天、任何时刻都能补，包括已经过去的今天</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="seg">
+          <button class="on" onclick="setView(this,'wk')">周</button>
+          <button onclick="setView(this,'mo')">月</button>
+        </div>
+        <div class="wkNav">
+          <button class="iconBtn" title="上一周">‹</button>
+          <span class="lb">11 月 9 日 – 15 日</span>
+          <button class="iconBtn" title="下一周">›</button>
+        </div>
+        <div class="filters" id="wkFilters">
+          <button class="fChip on" data-f="">全部账号</button>
+          <button class="fChip" data-f="tt"><span class="pfDot tt"></span>头条</button>
+          <button class="fChip" data-f="zh"><span class="pfDot zh"></span>知乎</button>
+          <button class="fChip" data-f="wx"><span class="pfDot wx"></span>公众号</button>
+          <button class="fChip" data-f="xhs"><span class="pfDot xhs"></span>小红书</button>
+          <button class="fChip" data-f="dy"><span class="pfDot dy"></span>抖音</button>
+        </div>
+        <div class="grow"></div>
+        <button class="btn" onclick="toast('按目标把本周空档排满，生成 4 条待排档期')">
+          <svg class="ic"><use href="#i-bolt"/></svg>按目标补齐
+        </button>
+      </div>
+
+      <div class="wk">
+        <div class="wkHead" id="wkHead"></div>
+        <div id="wkBody"></div>
+        <div class="wkFoot">
+          <span class="lg"><i style="background:var(--warn)"></i>待你过一眼</span>
+          <span class="lg"><i style="background:var(--brand)"></i>已批准，等自动发</span>
+          <span class="lg"><i style="background:var(--ok)"></i>已发出</span>
+          <span class="lg"><i style="background:var(--err)"></i>出问题了</span>
+          <span class="lg"><i style="background:#d9e0ee"></i>空档（占了时段还没稿）</span>
+          <span class="tip">点任意卡片可改时间 / 换账号 / 现在发 · 空格悬停出现「＋」</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================= 内容库 -->
+    <section class="page" id="p-content">
+      <div style="display:flex;align-items:flex-end;gap:14px">
+        <div>
+          <h1 class="h1">内容库</h1>
+          <p class="sub">只显示一件事：这篇发到哪了、下一步该谁动</p>
+        </div>
+        <div style="margin-left:auto;display:flex;gap:7px">
+          <button class="btn"><svg class="ic"><use href="#i-spark"/></svg>按选题写一篇</button>
+        </div>
+      </div>
+
+      <div class="toolbar" style="margin-top:16px">
+        <div class="filters">
+          <button class="fChip on">全部 12</button>
+          <button class="fChip">待你过一眼 2</button>
+          <button class="fChip">等自动发 3</button>
+          <button class="fChip">已发 6</button>
+          <button class="fChip">出问题 1</button>
+        </div>
+        <div class="grow"></div>
+        <input placeholder="搜标题…" style="padding:5px 10px;border:1px solid var(--line2);border-radius:7px;font-size:12px;outline:none;width:170px;font-family:inherit" />
+      </div>
+
+      <div class="card" style="padding-top:12px">
+        <div class="tblHead"><span>标题</span><span>状态</span><span>发到哪</span><span style="text-align:right">操作</span></div>
+
+        <div class="trow">
+          <div>
+            <div class="ti">手机拍月亮为什么总是糊</div>
+            <div class="tm"><span>知乎专栏 · 1860 字</span><span>·</span><span>3 分钟前更新</span></div>
+          </div>
+          <div><span class="tag warn"><span class="d"></span>待你过一眼</span></div>
+          <div class="chips"><span class="tag info">知乎 · 今天 21:30</span></div>
+          <div class="acts">
+            <button class="btn ghost" onclick="go('rhythm')">预览</button>
+            <button class="btn primary" onclick="openRun('zhihu','ok')">过稿并发布</button>
+          </div>
+        </div>
+
+        <div class="trow">
+          <div>
+            <div class="ti">2026 千元机怎么选（3 款真香）</div>
+            <div class="tm"><span>今日头条 · 2400 字</span><span>·</span><span>今天 07:40 批准</span></div>
+          </div>
+          <div><span class="tag info"><span class="d"></span>等自动发</span></div>
+          <div class="chips"><span class="tag idle">头条 · 明天 20:00</span><span class="tag idle">知乎 · 已备稿</span></div>
+          <div class="acts">
+            <button class="btn ghost">改</button>
+            <button class="btn" onclick="openRun('toutiao','ok')">现在发</button>
+          </div>
+        </div>
+
+        <div class="trow">
+          <div>
+            <div class="ti">双十一之后，这 3 类数码别急着买</div>
+            <div class="tm"><span>微信公众号 · 2100 字</span><span>·</span><span>3 天前批准</span></div>
+          </div>
+          <div><span class="tag err"><span class="d"></span>发不出去</span></div>
+          <div class="chips"><span class="tag idle">公众号 · 11-11 20:30</span></div>
+          <div class="acts">
+            <button class="btn ghost">看原因</button>
+            <button class="btn danger" onclick="openRun('wechat','fail')">去修复</button>
+          </div>
+        </div>
+
+        <div class="trow">
+          <div>
+            <div class="ti">桌面改造｜300 元搞定一个能久坐的工位</div>
+            <div class="tm"><span>小红书 · 820 字</span><span>·</span><span>今天 12:30 已发</span></div>
+          </div>
+          <div><span class="tag ok"><span class="d"></span>已发出</span></div>
+          <div class="chips"><span class="tag idle">小红书 · 12:30</span></div>
+          <div class="acts">
+            <button class="btn ghost">数据</button>
+            <button class="btn ghost">复制链接</button>
+          </div>
+        </div>
+
+        <div class="trow">
+          <div>
+            <div class="ti">一块好屏幕到底贵在哪</div>
+            <div class="tm"><span>知乎专栏 · 已备稿未排期</span></div>
+          </div>
+          <div><span class="tag idle"><span class="d"></span>还没排期</span></div>
+          <div class="chips"><span class="tag idle">无计划</span></div>
+          <div class="acts">
+            <button class="btn primary" onclick="go('rhythm')">排进去</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================= 账号 -->
+    <section class="page" id="p-accounts">
+      <div style="display:flex;align-items:flex-end;gap:14px">
+        <div>
+          <h1 class="h1">账号</h1>
+          <p class="sub">每个账号三件事：什么时候发、发多少、什么情况下会停下来等你</p>
+        </div>
+        <div style="margin-left:auto"><button class="btn primary"><svg class="ic"><use href="#i-plus"/></svg>接入账号</button></div>
+      </div>
+
+      <div class="acctGrid">
+        <div class="acct card">
+          <div class="acctTop"><span class="pfDot tt"></span><span class="nm">数码测评君</span><span class="tag ok"><span class="d"></span>正常</span></div>
+          <div class="acctMeta">今日头条 · 每周 5 篇 · 每天 20:00</div>
+          <div class="rule">
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>登录态有效</div>
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>稿件已批准 + 封面三图就绪</div>
+          </div>
+          <div class="ruleRes">到 20:00 会 <b>自动发布</b>，发完把链接回填到内容库</div>
+        </div>
+
+        <div class="acct card">
+          <div class="acctTop"><span class="pfDot zh"></span><span class="nm">周琪洁的数码笔记</span><span class="tag ok"><span class="d"></span>正常</span></div>
+          <div class="acctMeta">知乎专栏 · 每周 4 篇 · 每天 21:30</div>
+          <div class="rule">
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>登录态有效</div>
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>稿件已批准 + 封面就绪</div>
+          </div>
+          <div class="ruleRes">到 21:30 会 <b>自动发布</b></div>
+        </div>
+
+        <div class="acct card" style="border-color:#f6cfd0">
+          <div class="acctTop"><span class="pfDot wx"></span><span class="nm">芳华数码</span><span class="tag err"><span class="d"></span>登录过期</span></div>
+          <div class="acctMeta">微信公众号 · 每周 2 篇 · 每天 20:30</div>
+          <div class="rule">
+            <div class="ruleRow bad"><svg class="ic"><use href="#i-x"/></svg>登录态已过期（3 天前）</div>
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>稿件已批准 + 封面就绪</div>
+          </div>
+          <div class="ruleRes bad">到点会 <b>停下来等你</b>，不会静默失败 —— 扫码后选「继续发」即可</div>
+        </div>
+
+        <div class="acct card">
+          <div class="acctTop"><span class="pfDot xhs"></span><span class="nm">阿琪的桌面</span><span class="tag ok"><span class="d"></span>正常</span></div>
+          <div class="acctMeta">小红书 · 每周 6 篇 · 每天 12:30</div>
+          <div class="rule">
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>登录态有效</div>
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>封面 1 图就绪</div>
+          </div>
+          <div class="ruleRes">到 12:30 会 <b>自动发布</b></div>
+        </div>
+
+        <div class="acct card">
+          <div class="acctTop"><span class="pfDot dy"></span><span class="nm">数码碎片</span><span class="tag warn"><span class="d"></span>视频待补</span></div>
+          <div class="acctMeta">抖音 · 每周 3 篇 · 每天 18:00</div>
+          <div class="rule">
+            <div class="ruleRow ok"><svg class="ic"><use href="#i-check"/></svg>登录态有效</div>
+            <div class="ruleRow bad"><svg class="ic"><use href="#i-x"/></svg>11-15 那条还没有视频素材</div>
+          </div>
+          <div class="ruleRes bad">到点会 <b>只保存草稿</b>，因为抖音目前只能半自动</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================= 设计说明 -->
+    <section class="page" id="p-notes">
+      <h1 class="h1">这版改了什么</h1>
+      <p class="noteLead">
+        上一版的根本问题不是「缺功能」，而是 <b>状态散在四个页面、口径各自为政、动作没有出口</b>。
+        用户要在脑子里同时维护「哪篇有稿」「哪个时段空着」「为什么没自动发」，任何一处对不上就觉得工具坏了。
+        这版只做两件事：<b>把「接下来该干什么」变成界面上唯一的主角</b>，并且<b>把这个入口收成一个对话</b>——排期、发布、看数据、调策略都在同一句人话里说完。
+      </p>
+
+      <div class="fix">
+        <div class="fixCard">
+          <div class="no">改动 01</div>
+          <h4>第一屏就能动手，而不是先看仪表盘</h4>
+          <div class="was">打开是一个仪表盘 + 热榜 + 三个入口，看完不知道自己该干嘛。</div>
+          <div class="now">主入口是<b>对话</b>（说一句就出方案卡），副入口是<b>今日</b>（三件事按顺序排好，每件一个主按钮）。两条路都通向同一个动作，不再各自为政。</div>
+        </div>
+
+        <div class="fixCard">
+          <div class="no">改动 02</div>
+          <h4>八种状态收敛成五种用户语言</h4>
+          <div class="was">planned / pending-review / approved / publishing / published / failed / degraded / skipped，再加「空档」「候选」，同一个灰点代表三种意思。</div>
+          <div class="now"><b>空档 / 待你过一眼 / 等自动发 / 已发出 / 出问题。</b>对内状态照旧，对外只映射这五个，颜色也只留五种。</div>
+        </div>
+
+        <div class="fixCard">
+          <div class="no">改动 03</div>
+          <h4>发布节奏改成周网格，空格就是按钮</h4>
+          <div class="was">月历格子太窄、一屏只有天数没有账号；11-09 那种没档期的日子没有入口，等于死路。</div>
+          <div class="now"><b>行是账号、列是七天。</b>任何空格悬停出「＋」，点了就地写选题或挑文章；已占时段的空档直接显示「＋ 排这篇」。<b>不存在补不进去的日子。</b></div>
+        </div>
+
+        <div class="fixCard">
+          <div class="no">改动 04</div>
+          <h4>发布从「黑盒等待」变成可看的五步</h4>
+          <div class="was">点「现在发」后什么都不发生，几十秒后成败未知；失败原因埋在诊断目录里。</div>
+          <div class="now"><b>右侧抽屉逐步打勾</b>：打开浏览器 → 填标题正文 → 设封面 → 点发布 → 核对回执。<b>卡在哪一步就红在哪一步</b>，并给「重试这一步 / 转手动」。</div>
+        </div>
+
+        <div class="fixCard">
+          <div class="no">改动 05</div>
+          <h4>数字只有一套口径</h4>
+          <div class="was">账号卡「已排 6」实际是 6 个空档，一篇都发不出去；「已发布 4 篇」实际 1 篇。</div>
+          <div class="now"><b>有稿 X · 空档 Y</b> 永远分开写；<b>已发只数真实回执</b>，草稿、待审、待发都不计入。进度条按「已发 / 目标」画。</div>
+        </div>
+
+        <div class="fixCard">
+          <div class="no">改动 06</div>
+          <h4>自动发布的规则写在账号卡上</h4>
+          <div class="was">「为什么不自动发」是黑盒，用户只能一遍遍追问。</div>
+          <div class="now">每个账号一张<b>检查清单</b>（登录态 / 已批准 / 封面就绪），缺哪项直接标红，并写清后果：<b>是自动发、还是停下来等你、还是只存草稿</b>。</div>
+        </div>
+
+        <div class="fixCard" style="grid-column:1 / -1;border-color:#d9e2ff;background:linear-gradient(180deg,#f8faff,#fff)">
+          <div class="no">改动 07 · 核心</div>
+          <h4>一个账号一段对话，所有操作都从这里发起</h4>
+          <div class="was">排期要点进日历、发布要点卡片、看数据要去另一个页——同一件事要在脑子里搬运四次。</div>
+          <div class="now"><b>「对话」是默认落地页。</b>说一句「这周头条排 5 篇，晚上 8 点」就出方案卡；查数据、调策略、催发、改档期都在同一段对话里完成。<b>每个账号一条独立对话</b>，上下文不串；跨账号的事放「全局」。</div>
+        </div>
+      </div>
+
+      <div class="secHead" style="margin-top:26px"><h2>对话为什么是核心，而不是一个聊天框</h2><span class="hint">四条硬规则</span></div>
+      <div class="card" style="padding:14px 16px">
+        <div class="fix">
+          <div style="padding:0">
+            <div class="no" style="font-size:10.5px;font-weight:700;color:var(--brand);letter-spacing:1px">规则 01</div>
+            <h4 style="font-size:13px;font-weight:650;margin:3px 0 6px">说的每句话都要落成卡片</h4>
+            <div style="font-size:12px;color:var(--ink2);line-height:1.75">「我给你排了 5 条」不是一段文字，是一张<b>可勾选、可改时间、可撤销</b>的提案卡。<b>点「确认」才写库</b>——对话本身不构成合同，避免"说了但没做"。</div>
+          </div>
+          <div style="padding:0">
+            <div class="no" style="font-size:10.5px;font-weight:700;color:var(--brand);letter-spacing:1px">规则 02</div>
+            <h4 style="font-size:13px;font-weight:650;margin:3px 0 6px">按账号分线，上下文不串</h4>
+            <div style="font-size:12px;color:var(--ink2);line-height:1.75">头条的「别太硬广」不该影响公众号。所以<b>一条账号一条常驻对话</b>，右侧永远显示这个账号的目标、登录态、封面要求；跨账号只处理撞题材、整体节奏。</div>
+          </div>
+          <div style="padding:0">
+            <div class="no" style="font-size:10.5px;font-weight:700;color:var(--brand);letter-spacing:1px">规则 03</div>
+            <h4 style="font-size:13px;font-weight:650;margin:3px 0 6px">全过程留痕，且可回溯</h4>
+            <div style="font-size:12px;color:var(--ink2);line-height:1.75">每条卡片保留<b>当时的快照</b>（谁、何时、改了什么），后来计划再变也不复写历史。<b>「全部记录」</b>按时间跨账号汇总排期 / 发布 / 策略 / 失败，可筛选可导出。</div>
+          </div>
+          <div style="padding:0">
+            <div class="no" style="font-size:10.5px;font-weight:700;color:var(--brand);letter-spacing:1px">规则 04</div>
+            <h4 style="font-size:13px;font-weight:650;margin:3px 0 6px">每个建议都要给依据</h4>
+            <div style="font-size:12px;color:var(--ink2);line-height:1.75">「把知乎挪到 22:15」后面必须跟着<b>为什么</b>：粉丝活跃峰值、推荐池时机、掉档幅度。给不出数据的建议就明说给不出，<b>不要编一个理由</b>——编一次，之后每句话都要被怀疑。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="secHead" style="margin-top:26px"><h2>状态口径对照</h2><span class="hint">界面上只出现右边这一列</span></div>
+      <div class="card" style="padding:6px 6px 10px">
+        <table class="mapTbl">
+          <tr><th style="width:34%">内部状态</th><th>界面文案</th><th>颜色</th><th>用户该做什么</th></tr>
+          <tr><td>articleId = null</td><td><b>空档</b></td><td>灰虚线</td><td>点「排这篇」填选题或选文章</td></tr>
+          <tr><td>pending-review</td><td><b>待你过一眼</b></td><td>橙</td><td>看一眼，通过或退回</td></tr>
+          <tr><td>approved / publishing</td><td><b>等自动发</b></td><td>蓝</td><td>什么都不用做</td></tr>
+          <tr><td>published</td><td><b>已发出</b></td><td>绿</td><td>看链接 / 看数据</td></tr>
+          <tr><td>failed / degraded</td><td><b>出问题</b></td><td>红</td><td>看原因，重试或转手动</td></tr>
+          <tr><td>planned（占了时段没排）</td><td><b>空档</b></td><td>灰虚线</td><td>同上，不再单独有「已排期」</td></tr>
+          <tr><td>skipped</td><td>不显示</td><td>—</td><td>—</td></tr>
+        </table>
+      </div>
+
+      <div class="secHead"><h2>主线只有一条</h2></div>
+      <p class="noteLead" style="margin-top:0">
+        空档 <span style="color:var(--ink4)">→</span> 写稿 / 选稿 <span style="color:var(--ink4)">→</span> 待你过一眼
+        <span style="color:var(--ink4)">→</span> 等自动发 <span style="color:var(--ink4)">→</span> 已发出。
+        每一次状态变化都对应界面上一个可点的按钮，<b>没有「只能等」的中间态</b>。
+        自动发布只是把中间三步串起来的那根线，它停在哪里，界面上就红在哪里。
+      </p>
+    </section>
+
+  </div>
+</main>
+
+<!-- ============================ 发布执行抽屉 ============================ -->
+<div class="scrim" id="scrim" onclick="closeRun()"></div>
+<aside class="drawer" id="drawer">
+  <div class="drHead">
+    <div>
+      <div class="kicker" id="drKicker">现在发</div>
+      <h3 id="drTitle">手机拍月亮为什么总是糊</h3>
+    </div>
+    <button class="x" onclick="closeRun()"><svg class="ic"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="drBody">
+    <div class="drTarget" id="drTarget"></div>
+    <div class="progWrap">
+      <div class="prog"><i id="drProg"></i></div>
+      <span class="progTxt" id="drProgTxt">0%</span>
+    </div>
+    <div class="steps" id="drSteps"></div>
+    <div id="drMsg"></div>
+  </div>
+  <div class="drFoot" id="drFoot"></div>
+</aside>
+
+<!-- ============================ 浮层 ============================ -->
+<div class="pop" id="pop"></div>
+<div class="toast" id="toast"><svg class="ic"><use href="#i-check"/></svg><span id="toastTxt"></span></div>
+
+<script>
+/* ============================================================ 导航 */
+const CRUMB = { talk:'对话', today:'今日', rhythm:'发布节奏', content:'内容库', assets:'素材库', accounts:'账号', notes:'设计说明' };
+function go(id){
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('on', p.id === 'p-' + id));
+  document.querySelectorAll('.navItem[data-go]').forEach(b => b.classList.toggle('on', b.dataset.go === id));
+  document.getElementById('crumbName').textContent = CRUMB[id] || '';
+  document.querySelector('.scroll').scrollTop = 0;
+}
+document.querySelectorAll('.navItem[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
+
+function toast(t){
+  const el = document.getElementById('toast');
+  document.getElementById('toastTxt').textContent = t;
+  el.classList.add('on');
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => el.classList.remove('on'), 2200);
+}
+
+/* ============================================================ 周网格数据 */
+const DAYS = [
+  { d:9,  w:'一' },
+  { d:10, w:'二', today:true },
+  { d:11, w:'三' },
+  { d:12, w:'四' },
+  { d:13, w:'五' },
+  { d:14, w:'六' },
+  { d:15, w:'日' },
+];
+
+const LANES = [
+  { id:'tt', name:'数码测评君', plat:'今日头条', done:2, target:5,
+    cells:{
+      9:{ s:'done', time:'20:00', title:'电脑蓝屏代码怎么看？' },
+      10:{ s:'empty', time:'20:00' },
+      11:{ s:'ready', time:'20:00', title:'2026 千元机怎么选（3 款真香）' },
+      13:{ s:'review', time:'20:00', title:'手机充电越充越慢，是线的问题吗' }
+    }},
+  { id:'zh', name:'周琪洁的数码笔记', plat:'知乎专栏', done:1, target:4,
+    cells:{
+      9:{ s:'done', time:'21:30', title:'为什么旗舰机越来越贵' },
+      10:{ s:'review', time:'21:30', title:'手机拍月亮为什么总是糊' },
+      12:{ s:'empty', time:'21:30' },
+      14:{ s:'ready', time:'21:30', title:'一块好屏幕到底贵在哪' }
+    }},
+  { id:'wx', name:'芳华数码', plat:'微信公众号', done:0, target:2,
+    cells:{
+      11:{ s:'bad', time:'20:30', title:'双十一之后，这 3 类数码别急着买', note:'登录过期' }
+    }},
+  { id:'xhs', name:'阿琪的桌面', plat:'小红书', done:1, target:6,
+    cells:{
+      10:{ s:'ready', time:'12:30', title:'桌面改造｜300 元搞定' },
+      12:{ s:'empty', time:'12:30' },
+      14:{ s:'review', time:'12:30', title:'键盘轴体怎么选' }
+    }},
+  { id:'dy', name:'数码碎片', plat:'抖音', done:0, target:3,
+    cells:{
+      12:{ s:'empty', time:'18:00' },
+      15:{ s:'ready', time:'18:00', title:'三分钟看懂快充协议' }
+    }},
+];
+
+const STATE_TXT = { done:'已发出', ready:'等自动发', review:'待你过一眼', bad:'出问题' };
+const STATE_CLS = { done:'ok', ready:'info', review:'warn', bad:'err' };
+
+let filter = '';
+
+function renderWeek(){
+  // 表头
+  const head = document.getElementById('wkHead');
+  head.innerHTML = '<div class="cell" style="color:var(--ink4)">账号 / 日期</div>' +
+    DAYS.map(d => `<div class="cell ${d.today?'today':''}">
+      <b>${d.today ? '今天' : '周' + d.w}</b><span class="d">${d.d}</span>
+    </div>`).join('');
+
+  // 行
+  const body = document.getElementById('wkBody');
+  const rows = LANES.filter(l => filter === '' || l.id === filter);
+  body.innerHTML = rows.map(l => {
+    const cells = DAYS.map(d => {
+      const p = l.cells[d.d];
+      if (!p) {
+        return `<div class="cell ${d.today?'today':''}">
+          <button class="cellAdd" data-add="${d.d}" data-acct="${l.name}">
+            <svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg>加档期
+          </button>
+        </div>`;
+      }
+      if (p.s === 'empty') {
+        return `<div class="cell ${d.today?'today':''}">
+          <button class="pcard s-empty" data-fill="${d.d}" data-acct="${l.name}" data-time="${p.time}" title="这个时段还没有文章，点一下补上">
+            <span class="pc-time" style="margin-right:4px">${p.time}</span>
+            <span class="pc-empty">＋ 排这篇</span>
+          </button>
+          <button class="cellAdd" data-add="${d.d}" data-acct="${l.name}" style="min-height:26px">
+            <svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg>再加一条
+          </button>
+        </div>`;
+      }
+      return `<div class="cell ${d.today?'today':''}">
+        <button class="pcard s-${p.s}" data-card="${l.id}-${d.d}" data-acct="${l.name}" data-time="${p.time}" data-title="${p.title}" data-state="${p.s}">
+          <span class="pc-time">${p.time}</span>
+          <span class="pc-t">${p.title}</span>
+          ${p.s !== 'ready' ? `<span class="pc-state ${STATE_CLS[p.s]}">${p.note ? p.note : STATE_TXT[p.s]}</span>` : ''}
+        </button>
+        ${d.d === 13 && l.id === 'tt' ? `<button class="cellAdd" data-add="${d.d}" data-acct="${l.name}" style="min-height:26px"><svg class="ic" style="width:12px;height:12px"><use href="#i-plus"/></svg>再加一条</button>` : ''}
+      </div>`;
+    }).join('');
+
+    const pct = Math.min(100, Math.round(l.done / l.target * 100));
+    return `<div class="wkRow">
+      <div class="wkAcct">
+        <div class="top"><span class="pfDot ${l.id}"></span><span class="nm">${l.name}</span></div>
+        <div class="mt"><span class="num">${l.done}/${l.target} 篇</span><span>·</span><span>${l.plat}</span></div>
+      </div>
+      ${cells}
+    </div>`;
+  }).join('');
+
+  body.querySelectorAll('[data-card]').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); openCardPop(b); }));
+  body.querySelectorAll('[data-fill]').forEach(b => b.addEventListener('click', e => {
+    e.stopPropagation(); openComposerFor('11-' + String(b.dataset.fill).padStart(2,'0') + ' ' + b.dataset.time, b.dataset.acct, b);
+  }));
+  body.querySelectorAll('[data-add]').forEach(b => b.addEventListener('click', e => {
+    e.stopPropagation(); openComposerFor('11-' + String(b.dataset.add).padStart(2,'0') + ' 20:00', b.dataset.acct, b);
+  }));
+}
+
+document.getElementById('wkFilters').addEventListener('click', e => {
+  const b = e.target.closest('.fChip');
+  if (!b) return;
+  document.querySelectorAll('#wkFilters .fChip').forEach(x => x.classList.toggle('on', x === b));
+  filter = b.dataset.f;
+  renderWeek();
+});
+
+function setView(btn){
+  btn.parentElement.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === btn));
+  if (btn.textContent === '月') toast('月视图只用于回看历史，排期请用周视图');
+}
+
+renderWeek();
+
+/* ============================================================ 浮层 */
+const pop = document.getElementById('pop');
+let popAnchor = null;
+
+function placePop(anchor){
+  pop.classList.add('on');
+  const w = 284, h = pop.offsetHeight;
+  if (!anchor){
+    pop.style.left = (innerWidth - w) / 2 + 'px';
+    pop.style.top = Math.max(24, (innerHeight - h) / 2 - 40) + 'px';
+    popAnchor = pop;
+    return;
+  }
+  const r = anchor.getBoundingClientRect();
+  let left = r.left + r.width / 2 - w / 2;
+  let top = r.bottom + 6;
+  if (left + w > innerWidth - 12) left = innerWidth - w - 12;
+  if (left < 12) left = 12;
+  if (top + h > innerHeight - 12) top = r.top - h - 6;
+  pop.style.left = left + 'px';
+  pop.style.top = Math.max(12, top) + 'px';
+  popAnchor = anchor;
+}
+function closePop(){ pop.classList.remove('on'); popAnchor = null; }
+document.addEventListener('click', e => {
+  if (popAnchor && !pop.contains(e.target) && !popAnchor.contains(e.target)) closePop();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { closePop(); closeRun(); }
+});
+
+/* 卡片详情 */
+function openCardPop(el){
+  const { acct, time, title, state } = el.dataset;
+  const dc = el.closest('.cell');
+  const day = Array.from(dc.parentElement.children).indexOf(dc) - 1;
+  const dateTxt = '11-' + String(DAYS[day].d).padStart(2,'0') + ' ' + time;
+
+  pop.innerHTML = `
+    <div class="ph">
+      <span class="when">${dateTxt}</span>
+      <span class="tag ${STATE_CLS[state]}"><span class="d"></span>${STATE_TXT[state]}</span>
+    </div>
+    <div class="pt">${title}</div>
+    <div class="kv"><span>账号</span><span>${acct}</span></div>
+    <div class="kv"><span>稿件</span><span>已批准 · 封面就绪</span></div>
+    <div class="divider"></div>
+    ${state === 'review'
+      ? `<button class="rowAct" onclick="closePop();openRun('zhihu','ok')"><svg class="ic"><use href="#i-play"/></svg>看一下并发布</button>`
+      : state === 'bad'
+        ? `<button class="rowAct" style="color:var(--err)" onclick="closePop();openRun('wechat','fail')"><svg class="ic" style="stroke:var(--err)"><use href="#i-bolt"/></svg>查看原因并修复</button>`
+        : state === 'done'
+          ? `<button class="rowAct"><svg class="ic"><use href="#i-doc"/></svg>看发布链接与数据</button>`
+          : `<button class="rowAct" onclick="closePop();openRun('toutiao','ok')"><svg class="ic"><use href="#i-play"/></svg>现在发</button>`}
+    <button class="rowAct"><svg class="ic"><use href="#i-clock"/></svg>改时间 / 换账号</button>
+    <button class="rowAct danger" onclick="closePop();toast('已移除这条计划，文章保留在内容库')"><svg class="ic"><use href="#i-trash"/></svg>移除这条计划</button>
+  `;
+  placePop(el);
+}
+
+/* 加档期 / 排这篇 */
+let composeTarget = null;
+function openComposerFor(when, acct, anchor){
+  composeTarget = { when, acct };
+  pop.innerHTML = `
+    <div class="ph">
+      <span class="when">${when}</span>
+      <span class="tag idle"><span class="d"></span>空档</span>
+    </div>
+    <label>这条发什么</label>
+    <input id="slotTopic" placeholder="一句话选题，AI 来写（可留空）" autofocus />
+    <div class="hintRow">
+      <button onclick="fillTopic('电脑蓝屏代码怎么看')">蓝屏代码</button>
+      <button onclick="fillTopic('双十一后该买什么')">双十一</button>
+      <button onclick="fillTopic('千元机怎么选')">千元机</button>
+    </div>
+    <div class="divider"></div>
+    <button class="rowAct" onclick="closePop();toast('已打开文章选择器：从 12 篇已有稿里挑一篇')">
+      <svg class="ic"><use href="#i-doc"/></svg>从已有文章里选一篇
+    </button>
+    <div class="acts">
+      <button class="btn" onclick="closePop()">取消</button>
+      <button class="btn primary" onclick="createSlot()">创建</button>
+    </div>
+  `;
+  placePop(anchor && anchor !== document.body ? anchor : null);
+  setTimeout(() => { const i = document.getElementById('slotTopic'); if (i) i.focus(); }, 30);
+}
+function fillTopic(t){ const i = document.getElementById('slotTopic'); if (i) i.value = t; }
+function createSlot(){
+  const v = (document.getElementById('slotTopic') || {}).value || '';
+  closePop();
+  toast(v ? `已排上：${v}，正在按人设写稿` : '已占住这个时段，稍后可以在内容库挑一篇');
+}
+
+/* ============================================================ 发布执行 */
+const STEP_SETS = {
+  toutiao: ['打开浏览器，复用登录态', '填标题与正文', '设置封面（三图）', '点击「预览并发布」', '核对发布回执'],
+  zhihu:   ['打开浏览器，复用登录态', '填标题与正文', '选择专栏与话题', '点击「发布」', '核对发布回执'],
+  wechat:  ['打开浏览器，检测登录态', '填标题与正文', '上传封面与摘要', '点击「群发」', '核对发布回执'],
+};
+const RUN_META = {
+  toutiao: { plat:'今日头条', acct:'数码测评君', title:'2026 千元机怎么选（3 款真香）' },
+  zhihu:   { plat:'知乎专栏', acct:'周琪洁的数码笔记', title:'手机拍月亮为什么总是糊' },
+  wechat:  { plat:'微信公众号', acct:'芳华数码', title:'双十一之后，这 3 类数码别急着买' },
+};
+
+let runToken = 0, lastRun = null, runCount = 0;
+
+function openRun(key, mode){
+  key = key || 'toutiao';
+  document.querySelector('.drawer').classList.add('on');
+  document.getElementById('scrim').classList.add('on');
+
+  const meta = RUN_META[key];
+  const steps = STEP_SETS[key];
+  document.getElementById('drKicker').textContent = mode === 'fail' ? '需要你介入' : '现在发';
+  document.getElementById('drTitle').textContent = meta.title;
+  document.getElementById('drTarget').innerHTML =
+    `<span class="pfDot ${key === 'toutiao' ? 'tt' : key === 'zhihu' ? 'zh' : 'wx'}"></span>
+     发到 <b>${meta.acct}</b> · ${meta.plat}`;
+  document.getElementById('drMsg').innerHTML = '';
+  const bar = document.getElementById('drProg');
+  bar.style.width = '0%';
+  bar.style.background = '';
+  document.getElementById('drProgTxt').textContent = '0%';
+  document.getElementById('drFoot').innerHTML = '';
+  document.getElementById('drSteps').innerHTML = steps.map((t, i) => `
+    <div class="stepRow" id="st-${i}">
+      <span class="dot"><svg class="ic"><use href="#i-check"/></svg></span>
+      <div><div class="t">${t}</div><div class="m" id="stm-${i}"></div></div>
+      <span class="rt" id="strt-${i}"></span>
+    </div>`).join('');
+
+  const failAt = mode === 'fail' ? 0 : -1;
+  const token = ++runToken;          // 换一次运行就作废上一轮的定时器
+  lastRun = key;
+
+  const setProg = (p, bad) => {
+    bar.style.width = p + '%';
+    if (bad) bar.style.background = 'var(--err)';
+    document.getElementById('drProgTxt').textContent = p + '%';
+  };
+
+  /** 逐步推进：每步用显式下标，不依赖可变的循环变量。 */
+  const runStep = (idx) => {
+    if (token !== runToken) return;
+    const row = document.getElementById('st-' + idx);
+    if (row === null) return;
+
+    // 失败演示：停在第一步（登录态）
+    if (idx === failAt) {
+      row.className = 'stepRow bad';
+      row.querySelector('.dot').innerHTML = '';
+      const m = document.getElementById('stm-' + idx);
+      if (m) m.textContent = '登录态已过期（3 天前），页面跳到了扫码登录';
+      setProg(Math.round(idx / steps.length * 100), true);
+      document.getElementById('drMsg').innerHTML =
+        '<div class="drNote"><b>没有静默失败。</b>任务停在第一步，稿子还在队列里没动过。扫码后可以选「从这里继续」，或者改到明天。</div>';
+      document.getElementById('drFoot').innerHTML =
+        '<button class="btn primary grow" onclick="toast(\'已打开公众号后台二维码\')">扫码重新登录</button>' +
+        '<button class="btn" onclick="closeRun();toast(\'已顺延到明天 20:30\')">顺延明天</button>' +
+        '<button class="btn" onclick="closeRun()">先放着</button>';
+      return;
+    }
+
+    row.className = 'stepRow act';
+    row.querySelector('.dot').innerHTML = '<span class="spin"></span>';
+    const mm = document.getElementById('stm-' + idx);
+    if (mm) mm.textContent = '进行中…';
+    setProg(Math.round(idx / steps.length * 100));
+    const stepStart = performance.now();
+
+    setTimeout(() => {
+      if (token !== runToken) return;
+      row.className = 'stepRow ok';
+      row.querySelector('.dot').innerHTML = '<svg class="ic"><use href="#i-check"/></svg>';
+      const m2 = document.getElementById('stm-' + idx);
+      if (m2) m2.textContent = '';
+      const rt = document.getElementById('strt-' + idx);
+      if (rt) rt.textContent = ((performance.now() - stepStart) / 1000).toFixed(1) + 's';
+      setProg(Math.round((idx + 1) / steps.length * 100));
+
+      if (idx + 1 === steps.length) {
+              document.getElementById('drMsg').innerHTML =
+          '<div class="drNote ok"><b>已发布。</b>回执核对通过，链接已回填到内容库，这条计划标记为「已发出」。</div>';
+        document.getElementById('drFoot').innerHTML =
+          '<button class="btn primary" onclick="closeRun()">完成</button>' +
+          '<button class="btn" onclick="toast(\'已复制发布链接\')">复制链接</button>';
+        markPublished(meta.title);
+        bumpRun();
+      } else {
+        runStep(idx + 1);
+      }
+    }, 620);
+  };
+
+  runStep(0);
+}
+/** 发布成功后把周网格里对应那张卡落成「已发出」——状态要自己走完，别让用户回来手动改。 */
+function markPublished(title){
+  let changed = false;
+  for (const l of LANES){
+    for (const k of Object.keys(l.cells)){
+      const c = l.cells[k];
+      if (c.title === title && c.s !== 'done'){
+        c.s = 'done';
+        c.note = undefined;
+        l.done = Math.min(l.target, l.done + 1);
+        changed = true;
+      }
+    }
+  }
+  if (changed) renderWeek();
+}
+
+function openRunLast(){
+  if (lastRun) openRun(lastRun, 'ok');
+  else toast('当前没有进行中的发布任务');
+}
+function closeRun(){
+  document.querySelector('.drawer').classList.remove('on');
+  document.getElementById('scrim').classList.remove('on');
+  runToken++;   // 让还没跑完的步骤回调作废
+}
+function bumpRun(){
+  runCount++;
+  const pill = document.getElementById('runPill');
+  const n = document.getElementById('runCount');
+  n.textContent = runCount;
+  n.style.display = '';
+  pill.title = '本次会话已发出 ' + runCount + ' 条，点开看最近一次的过程';
+  pill.classList.add('hot');
+  setTimeout(() => pill.classList.remove('hot'), 1800);
+}
+
+/* ============================================================ 对话（核心界面）
+ * 设计要点：
+ *  1) 一个账号一段常驻对话——上下文、语气、目标都不串；跨账号的事放进「全局」。
+ *  2) 助手说的每句"我给你排了 / 我改了"，都必须落成一张可勾选、可撤销的卡片，
+ *     点「确认」才写库，绝不靠对话文本当合同。
+ *  3) 每条卡片保留当时的快照（谁、什么时候、改了什么），后来计划再变也不复写历史。
+ * ============================================================ */
+
+const PLAT = {
+  tt:  { name:'今日头条', color:'#f04142', av:'头' },
+  zh:  { name:'知乎专栏', color:'#0d6efd', av:'知' },
+  wx:  { name:'微信公众号', color:'#20b25b', av:'公' },
+  xhs: { name:'小红书', color:'#ff2e4d', av:'红' },
+  dy:  { name:'抖音', color:'#161823', av:'抖' },
+  all: { name:'全局', color:'#5a6274', av:'全' },
+};
+const NAME = { tt:'数码测评君', zh:'周琪洁的数码笔记', wx:'芳华数码', xhs:'阿琪的桌面', dy:'数码碎片', all:'全局 · 跨账号' };
+
+/* ---- 上下文（右侧面板用；真实实现里来自 /api/media/accounts） ---- */
+const CTX = {
+  tt:  { target:5, done:2, empty:1, login:'ok',  at:'每天 20:00', rule:'稿件已批准 + 封面三图' },
+  zh:  { target:4, done:2, empty:1, login:'ok',  at:'每天 21:30', rule:'稿件已批准 + 封面' },
+  wx:  { target:2, done:0, empty:0, login:'bad', at:'每天 20:30', rule:'稿件已批准 + 封面' },
+  xhs: { target:6, done:1, empty:2, login:'ok',  at:'每天 12:30', rule:'封面单图' },
+  dy:  { target:3, done:0, empty:1, login:'ok',  at:'每天 18:00', rule:'需视频素材，只存草稿' },
+  all: null,
+};
+
+/* ---- 会话与消息 ---- */
+const CHATS = [
+  {
+    id:'tt', acct:'tt', last:'5 条待确认：点「确认写入」才生效', time:'09:13', unread:0,
+    msgs:[
+      { role:'u', time:'09:12', text:'这周头条排 5 篇，晚上 8 点左右，别太硬广' },
+      { role:'a', time:'09:12', text:'看了下现状：本周目标 5 篇、已发 2 篇，<span class="hl">今天 20:00 还是空档</span>。按「每周 5 篇 + 晚上 8 点」先排 5 条：3 条用你已有的稿，2 条我按人设写。',
+        card:{
+          type:'proposal', id:'p1', state:'pending',
+          title:'11-10 ~ 11-15 · 头条号',
+          rows:[
+            { on:true, when:'今天 20:00', title:'电脑蓝屏代码怎么看？', src:'已有稿' },
+            { on:true, when:'周三 20:00', title:'2026 千元机怎么选（3 款真香）', src:'已有稿' },
+            { on:true, when:'周五 20:00', title:'手机充电越充越慢，是线的问题吗', src:'已有稿' },
+            { on:true, when:'周六 11:00', title:'双十一之后还值得买的三件', src:'新写 · 约 6 分钟' },
+            { on:true, when:'周日 20:00', title:'一块好屏幕到底贵在哪', src:'新写 · 约 6 分钟' },
+          ],
+          sum:'5 条 · 3 稿已有 · 2 篇待写',
+          acts:[ {t:'确认写入', cls:'primary', fn:'confirmProposal'}, {t:'全部改到 20:30', fn:'shiftAll'}, {t:'只要工作日', fn:'weekdayOnly'} ],
+        } },
+      { role:'a', time:'09:13', text:'周六那条我放到了 <b>11:00</b>：你粉丝午间活跃度比晚上高 18%，周末更明显。不合意直接说时间就行。' },
+      { role:'a', time:'09:13', text:'上面这张卡<b>还没写库</b>——你点「确认写入」它才生成计划；不点就当没发生。确认后发布前 30 分钟会在这里提醒你过一眼。' },
+    ],
+  },
+  {
+    id:'zh', acct:'zh', last:'已改 1 项：知乎 21:30 → 22:15，周四起生效', time:'昨天', unread:0,
+    msgs:[
+      { role:'u', time:'昨天 21:40', text:'知乎最近阅读掉了，帮我看看' },
+      { role:'a', time:'昨天 21:40', text:'拉了最近 14 天：篇均阅读从 1.21 万掉到 6800，掉了 44%。三个原因，按影响排：',
+        card:{
+          type:'data', id:'d1',
+          title:'周琪洁的数码笔记 · 近 7 篇',
+          bars:[ {h:100,s:'1.21w'}, {h:91,s:'1.10w'}, {h:81,s:'0.98w'}, {h:60,s:'0.72w'}, {h:55,s:'0.66w',hi:true}, {h:59,s:'0.71w',hi:true}, {h:56,s:'0.68w',hi:true} ],
+          foot:'近 3 篇明显掉档，与改时段同时发生',
+          nums:[ {k:'篇均阅读',v:'6800',d:'-44%'}, {k:'发布时段',v:'21:30',d:''}, {k:'标题均长',v:'27 字',d:''} ],
+        } },
+      { role:'a', time:'昨天 21:41', text:'<b>1</b> 你的粉丝活跃峰值在 22:00–23:00，你 21:30 发，前半小时根本没吃到推荐池；<b>2</b> 标题均长 27 字，移动端信息流会截断；<b>3</b> 这两周有 3 个选题和头条重合，同一批读者看过就不点了。',
+        card:{
+          type:'strategy', id:'s1', state:'pending',
+          title:'知乎号 · 投放策略调整',
+          rows:[
+            { k:'发布时段', old:'21:30', now:'22:15', why:'对齐活跃峰值' },
+            { k:'标题长度', old:'27 字', now:'≤ 18 字', why:'移动端不截断' },
+            { k:'选题去重', old:'—', now:'与头条重合时让路', why:'同一批读者' },
+          ],
+          foot:'试运行 2 周，随时可回滚 ｜ 只影响之后新建的计划',
+          acts:[ {t:'就按这个改', cls:'primary', fn:'confirmStrategy'}, {t:'只改时间', fn:'strategyTimeOnly'}, {t:'先试三天', fn:'strategyThreeDays'} ],
+        } },
+      { role:'u', time:'昨天 21:44', text:'只改时间，别动标题' },
+      { role:'sys', time:'昨天 21:44', card:{ type:'receipt', text:'已改 <b>1 项</b>：知乎 21:30 → 22:15，本周四起生效', undo:'撤回' } },
+    ],
+  },
+  {
+    id:'wx', acct:'wx', last:'现在发不了：公众号登录态 3 天前过期', time:'今天', unread:1,
+    msgs:[
+      { role:'u', time:'今天 08:40', text:'双十一那篇今天能发吗' },
+      { role:'a', time:'今天 08:40', text:'现在发不了。<span class="hl">公众号登录态 3 天前过期</span>，发布任务停在第一步，稿子没动过。',
+        card:{
+          type:'run', id:'r1',
+          title:'双十一之后，这 3 类数码别急着买',
+          target:'芳华数码 · 微信公众号',
+          steps:[ {t:'打开浏览器，检测登录态', s:'bad', m:'登录态已过期，页面跳到了扫码登录'},
+                  {t:'填标题与正文'}, {t:'上传封面与摘要'}, {t:'点击「群发」'}, {t:'核对发布回执'} ],
+          note:'任务已挂起，没有任何副作用',
+        } },
+      { role:'a', time:'今天 08:41', text:'两条路：现在扫码我接着发（约 1 分钟）；或者顺延到明天 20:30，不影响周四那条。',
+        card:{ type:'ask', opts:['现在扫码发','顺延明天'] } },
+    ],
+  },
+  {
+    id:'all', acct:'all', last:'已把小红书那条从 11-12 挪到 11-13', time:'昨天', unread:0,
+    msgs:[
+      { role:'u', time:'昨天 18:02', text:'这周三平台别撞题材' },
+      { role:'a', time:'昨天 18:02', text:'查了 11-12：知乎 21:30《键盘轴体怎么选》和小红书 12:30《桌面改造》都是桌面外设题材，同一天发会互相抢量。建议把小红书那条挪到 <b>11-13 12:30</b>，那天目前是空的。',
+        card:{
+          type:'proposal', id:'p2', state:'pending',
+          title:'跨账号去重 · 11-12',
+          rows:[ { on:true, when:'11-12 → 11-13', title:'桌面改造｜300 元搞定 · 小红书 12:30', src:'挪期' } ],
+          sum:'1 条挪期 · 不新增内容',
+          acts:[ {t:'确认挪期', cls:'primary', fn:'confirmProposal'}, {t:'算了', fn:'dismissProposal'} ],
+        } },
+      { role:'u', time:'昨天 18:05', text:'挪' },
+      { role:'sys', time:'昨天 18:05', card:{ type:'receipt', text:'已把小红书那条从 <b>11-12</b> 挪到 <b>11-13 12:30</b>', undo:'撤回' } },
+    ],
+  },
+];
+
+/* ---- 全部操作记录（跨账号、只读留痕） ---- */
+const RECORDS = [
+  { group:'今天', items:[
+    { tm:'09:24', tag:'排期', cls:'info', text:'<b>头条号</b> 新增 5 条档期（3 已有稿 / 2 待写），来自对话「这周头条排 5 篇」' },
+    { tm:'09:15', tag:'规则', cls:'idle', text:'<b>头条号</b> 新增写作规则：避免硬广' },
+    { tm:'08:41', tag:'失败', cls:'err',  text:'<b>公众号</b> 登录态过期，发布任务挂起（未产生副作用）' },
+    { tm:'08:40', tag:'发布', cls:'ok',   text:'<b>小红书</b> 12:30《桌面改造｜300 元搞定》发布成功' },
+  ]},
+  { group:'昨天', items:[
+    { tm:'21:44', tag:'策略', cls:'warn', text:'<b>知乎号</b> 发布时段 21:30 → 22:15（试运行 2 周）' },
+    { tm:'18:05', tag:'排期', cls:'info', text:'<b>小红书</b> 11-12 12:30 → 11-13 12:30（跨账号去重）' },
+    { tm:'12:31', tag:'发布', cls:'ok',   text:'<b>小红书</b> 12:30《键盘清洁三步》发布成功' },
+  ]},
+  { group:'11-08', items:[
+    { tm:'20:32', tag:'发布', cls:'ok',   text:'<b>公众号</b> 20:30《国产屏到底行不行》发布成功' },
+    { tm:'20:00', tag:'发布', cls:'ok',   text:'<b>头条号</b> 20:00《为什么手机越用越卡》发布成功' },
+  ]},
+];
+
+let curChat = 'tt';
+let leftTab = 'threads';
+let recFilter = '全部';
+
+/* ---- 左侧列表 ---- */
+function renderThreads(){
+  const box = document.getElementById('tlScroll');
+  if (leftTab === 'records'){
+    const FILTERS = ['全部','排期','发布','策略','失败'];
+    const keep = r => recFilter === '全部' || r.tag === recFilter;
+    const total = RECORDS.reduce((n, g) => n + g.items.filter(keep).length, 0);
+    box.innerHTML = `<div class="recF">` + FILTERS.map(f =>
+      `<button class="` + (recFilter === f ? 'on' : '') + `" data-rec="` + f + `">` + f + `</button>`).join('') + `</div>
+      <div class="recList">` + RECORDS.map(g => {
+        const items = g.items.filter(keep);
+        if (items.length === 0) return '';
+        return `<div class="tlGroup">` + g.group + `</div>` + items.map(r => `<div class="rec">
+          <span class="tm">` + r.tm + `</span>
+          <span class="tag ` + r.cls + `">` + r.tag + `</span>
+          <div class="rt">` + r.text + `</div>
+        </div>`).join('');
+      }).join('') +
+      `<div style="padding:10px 14px 4px"><button class="btn" style="width:100%;justify-content:center" onclick="toast('已导出 CSV：共 168 条操作记录')">
+        <svg class="ic"><use href="#i-doc"/></svg>导出${recFilter === '全部' ? '全部' : recFilter}记录（` + total + ` 条）</button></div></div>`;
+    box.querySelectorAll('[data-rec]').forEach(b => b.addEventListener('click', () => {
+      recFilter = b.dataset.rec; renderThreads();
+    }));
+    return;
+  }
+  box.innerHTML = `<div class="tlGroup">按账号</div>` + CHATS.map(c => {
+    const p = PLAT[c.acct];
+    return `<div class="thread ` + (c.id === curChat ? 'on' : '') + `" data-chat="` + c.id + `">
+      <div class="av" style="background:` + p.color + `">` + p.av + `</div>
+      <div style="min-width:0">
+        <div class="nm">` + (c.acct === 'all' ? '全局 · 跨账号' : NAME[c.acct]) +
+          (c.unread ? '<span class="dotNew"></span>' : '') + `<span class="t">` + c.time + `</span></div>
+        <div class="last">` + c.last + `</div>
+      </div>
+    </div>`;
+  }).join('') + `
+    <div class="tlGroup">已归档</div>
+    <div class="thread" onclick="toast('已打开 10 月归档对话（只读）')">
+      <div class="av" style="background:#c3cbdb">归</div>
+      <div style="min-width:0">
+        <div class="nm">10 月排期复盘<span class="t">10-31</span></div>
+        <div class="last">下个月头条加到 6 篇试试</div>
+      </div>
+    </div>`;
+  box.querySelectorAll('[data-chat]').forEach(el => {
+    el.addEventListener('click', () => openChat(el.dataset.chat));
+  });
+}
+
+function cur(){ return CHATS.find(c => c.id === curChat); }
+
+function openChat(id){
+  curChat = id;
+  renderThreads();
+  renderHead();
+  renderMsgs();
+  renderCtx();
+  document.getElementById('qChips').innerHTML = quickChips();
+}
+
+function renderHead(){
+  const c = cur(), p = PLAT[c.acct];
+  document.getElementById('talkHead').innerHTML = `
+    <div class="av" style="background:` + p.color + `">` + p.av + `</div>
+    <div>
+      <div class="nm">` + NAME[c.acct] + `</div>
+      <div class="mt">` + p.name + ` · 这段对话只影响这个账号</div>
+    </div>
+    <div class="right">
+      <button class="btn ghost" onclick="toast('已把这 8 条对话连同卡片导出为 Markdown')"><svg class="ic"><use href="#i-doc"/></svg>导出</button>
+      <button class="btn ghost" onclick="showRecords()"><svg class="ic"><use href="#i-history"/></svg>记录</button>
+    </div>`;
+}
+
+function showRecords(){
+  leftTab = 'records';
+  document.querySelectorAll('#tlTabs button').forEach(b => b.classList.toggle('on', b.dataset.ltab === 'records'));
+  renderThreads();
+}
+
+/* ---- 消息 ---- */
+function renderMsgs(){
+  const box = document.getElementById('msgs');
+  const c = cur(), p = PLAT[c.acct];
+  box.innerHTML = `<div class="daySep">今天</div>` + c.msgs.map((m, i) => msgHtml(m, i, p)).join('');
+  bindMsg(box);
+  // 短对话从头读（先看到结论和卡片），长对话落到最新一条
+  box.scrollTop = box.scrollHeight > box.clientHeight * 1.35 ? box.scrollHeight : 0;
+}
+
+function msgHtml(m, idx, p){
+  if (m.role === 'sys'){
+    return `<div style="display:flex;justify-content:center;width:100%">` + cardHtml(m.card, idx) + `</div>`;
+  }
+  const me = m.role === 'u';
+  const av = me
+    ? `<div class="av" style="background:linear-gradient(140deg,#8ea2ff,#4d6bfe)">周</div>`
+    : `<div class="av" style="background:` + p.color + `">` + p.av + `</div>`;
+  return `<div class="msg ` + (me ? 'mine' : 'ai') + `">
+    ` + av + `
+    <div class="body">
+      ` + (m.text ? `<div class="bubble">` + m.text + `</div>` : '') + `
+      ` + (m.card ? cardHtml(m.card, idx) : '') + `
+      <div class="msgFoot"><span>` + (m.time || '') + `</span>` +
+      (me ? '' : `<span class="a" onclick="toast('已复制这条回复')">复制</span><span class="a" onclick="toast('已把这段固化为长期规则')">固化为规则</span>`) +
+      `</div>
+    </div>
+  </div>`;
+}
+
+function cardHtml(c, idx){
+  if (!c) return '';
+  if (c.type === 'proposal') return proposalHtml(c, idx);
+  if (c.type === 'data') return dataHtml(c);
+  if (c.type === 'strategy') return strategyHtml(c, idx);
+  if (c.type === 'run') return runHtml(c);
+  if (c.type === 'receipt'){
+    return `<div class="receipt"><svg class="ic" style="width:13px;height:13px;stroke:#12a05c"><use href="#i-check"/></svg><div>` + c.text + `</div>` +
+      (c.undo ? `<button class="btn" onclick="toast('已` + c.undo + `，改动已回滚')">` + c.undo + `</button>` : '') + `</div>`;
+  }
+  if (c.type === 'ask'){
+    return `<div style="display:flex;gap:6px;margin-top:7px;flex-wrap:wrap">` +
+      c.opts.map(o => `<button class="qChip" onclick="toast('已选：` + o + `')">` + o + `</button>`).join('') + `</div>`;
+  }
+  return '';
+}
+
+function proposalHtml(c, idx){
+  if (c.state === 'done'){
+    return `<div class="kcard"><div class="kHead"><span class="kt">` + c.title + `</span><span class="tag ok"><span class="d"></span>已写入</span></div>
+      <div class="kBody" style="padding:9px 12px;font-size:12px;color:var(--ink3)">` + c.sum + ` · 写库时间 ` + (c.at || '09:15') + `</div></div>`;
+  }
+  return `<div class="kcard">
+    <div class="kHead"><span class="kt">` + c.title + `</span><span class="tag info"><span class="d"></span>待你确认</span></div>
+    <div class="kBody">` + c.rows.map((r, i) => {
+      const parts = r.when.split(' ');
+      return `<div class="prow ` + (r.on ? 'on' : '') + `" data-ck="` + idx + `-` + i + `">
+        <span class="ck"><svg class="ic"><use href="#i-check"/></svg></span>
+        <span class="pw"><b>` + parts[0] + `</b>` + (parts[1] || '') + `</span>
+        <span class="pt2"><span>` + r.title + `</span><span class="eta">` + r.src + `</span></span>
+      </div>`;
+    }).join('') + `</div>
+    <div class="kFoot"><span class="sum">` + c.sum + `</span>` +
+      c.acts.map(a => `<button class="btn ` + (a.cls || '') + `" data-act="` + a.fn + `" data-idx="` + idx + `">` + a.t + `</button>`).join('') +
+    `</div>
+  </div>`;
+}
+
+function dataHtml(c){
+  return `<div class="kcard">
+    <div class="kHead"><span class="kt">` + c.title + `</span><span class="tag idle">近 7 篇</span></div>
+    <div class="bars">` + c.bars.map(b => `<div class="b ` + (b.hi ? 'hi' : '') + `">
+      <i style="height:` + b.h + `%"></i><u>` + b.s + `</u></div>`).join('') + `</div>
+    <div class="barFoot"><span style="width:6px;height:6px;border-radius:50%;background:var(--brand);display:inline-block"></span>` + c.foot + `</div>
+    <div class="numRow">` + c.nums.map(n => `<div><div class="k">` + n.k + `</div><div class="v ` + (n.d && n.d.charAt(0) === '-' ? 'dn' : '') + `">` + n.v + `<em>` + n.d + `</em></div></div>`).join('') + `</div>
+  </div>`;
+}
+
+function strategyHtml(c, idx){
+  if (c.state === 'done'){
+    return `<div class="kcard"><div class="kHead"><span class="kt">` + c.title + `</span><span class="tag ok"><span class="d"></span>已生效</span></div>
+      <div class="kBody" style="padding:9px 12px;font-size:12px;color:var(--ink3)">` + (c.applied || '已按选择应用') + ` · 可在账号页随时回滚</div></div>`;
+  }
+  return `<div class="kcard">
+    <div class="kHead"><span class="kt">` + c.title + `</span><span class="tag warn"><span class="d"></span>建议</span></div>
+    <div class="kBody">` + c.rows.map(r => `<div class="strow"><span class="sk">` + r.k + `</span>
+      <span class="sv"><span class="old">` + r.old + `</span><span class="arr">→</span><span class="new">` + r.now + `</span><span class="why">` + r.why + `</span></span></div>`).join('') + `</div>
+    <div class="kFoot"><span class="sum">` + c.foot + `</span>` +
+      c.acts.map(a => `<button class="btn ` + (a.cls || '') + `" data-act="` + a.fn + `" data-idx="` + idx + `">` + a.t + `</button>`).join('') +
+    `</div>
+  </div>`;
+}
+
+function runHtml(c){
+  const steps = c.steps.map(s => `<div class="rstep ` + (s.s || '') + `">
+      <span class="d">` + (s.s === 'bad' ? '' : '<svg class="ic"><use href="#i-check"/></svg>') + `</span>
+      <span class="t">` + s.t + `</span>
+      <span class="rt">` + (s.s === 'bad' ? '卡住' : '待执行') + `</span></div>`).join('');
+  const msgs = c.steps.filter(s => s.m).map(s => `<div style="font-size:10.5px;color:var(--err);padding:2px 0 0 24px">` + s.m + `</div>`).join('');
+  return `<div class="runCard">
+    <div class="runTop"><span class="tag err" style="height:17px"><span class="d"></span>挂起</span><b>` + c.title + `</b></div>
+    <div style="padding:3px 12px 0;font-size:11px;color:var(--ink3)">` + c.target + `</div>
+    <div class="runSteps">` + steps + msgs + `</div>
+    <div class="runMsg"><div class="drNote" style="margin:0">` + c.note + `。<b>稿子还在队列里，没有半途截断。</b></div>
+      <div style="display:flex;gap:6px;margin-top:9px">
+        <button class="btn primary" style="flex:1;justify-content:center" onclick="toast('已打开公众号后台二维码')">扫码继续</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="toast('已顺延到明天 20:30')">顺延明天</button>
+      </div></div>
+  </div>`;
+}
+
+/* ---- 卡片交互 ---- */
+function bindMsg(box){
+  box.querySelectorAll('[data-ck]').forEach(el => {
+    el.addEventListener('click', () => {
+      const pair = el.dataset.ck.split('-');
+      const c = cur().msgs[Number(pair[0])].card;
+      const r = c.rows[Number(pair[1])];
+      r.on = !r.on;
+      el.classList.toggle('on', r.on);
+      const on = c.rows.filter(x => x.on);
+      c.sum = on.length + ' 条 · ' + on.filter(x => /已有稿/.test(x.src)).length + ' 稿已有 · ' +
+        on.filter(x => /新写/.test(x.src)).length + ' 篇待写';
+      const sumEl = el.closest('.kcard').querySelector('.sum');
+      if (sumEl) sumEl.textContent = c.sum;
+    });
+  });
+  box.querySelectorAll('[data-act]').forEach(el => {
+    el.addEventListener('click', () => {
+      const c = cur().msgs[Number(el.dataset.idx)].card;
+      const fn = el.dataset.act;
+      if (fn === 'confirmProposal'){
+        c.state = 'done'; c.at = '刚刚';
+        cur().last = '已写入 ' + c.sum;
+        renderMsgs(); renderThreads();
+        toast('已写入 ' + c.sum + '，可在发布节奏查看');
+      } else if (fn === 'shiftAll'){
+        c.rows.forEach(r => { r.when = r.when.replace(/\d{2}:\d{2}$/, '20:30'); });
+        renderMsgs(); toast('已全部改到 20:30，其他不变');
+      } else if (fn === 'weekdayOnly'){
+        c.rows.forEach(r => { if (/周六|周日/.test(r.when)) r.on = false; });
+        renderMsgs(); toast('已去掉周末两条，剩 3 条');
+      } else if (fn === 'dismissProposal'){
+        c.state = 'done'; c.sum = '已忽略，未做任何改动';
+        renderMsgs();
+      } else if (fn === 'confirmStrategy'){
+        c.state = 'done'; c.applied = '已应用 3 项（时段 / 标题 / 选题去重）';
+        renderMsgs(); toast('策略已生效，2 周后我拿数据回来找你');
+      } else if (fn === 'strategyTimeOnly'){
+        c.state = 'done'; c.applied = '只应用了时段：21:30 → 22:15';
+        renderMsgs(); toast('只改了时段，标题规则保持不变');
+      } else if (fn === 'strategyThreeDays'){
+        c.state = 'done'; c.applied = '试运行 3 天（11-11 至 11-13），到期自动回滚';
+        renderMsgs(); toast('已设为试运行 3 天');
+      }
+    });
+  });
+}
+
+/* ---- 右侧上下文 ---- */
+function renderCtx(){
+  const c = cur();
+  const box = document.getElementById('talkCtx');
+  if (c.acct === 'all'){
+    box.innerHTML = `<div class="ctxSec"><div class="ctxT">这段对话的范围</div>
+      <div class="ctxCard"><div style="font-size:12px;line-height:1.75;color:var(--ink2)">
+        跨账号视角。适合处理<b>撞题材、跨平台排期、整体节奏</b>这类事；具体到某个账号的写法偏好，请切到对应账号的对话。</div></div></div>
+      <div class="ctxSec"><div class="ctxT">本周总量</div>
+      <div class="ctxCard">
+        <div class="ctxRow"><span>计划总数</span><span>12 条</span></div>
+        <div class="ctxRow"><span>已发出</span><span class="ok">4 条</span></div>
+        <div class="ctxRow"><span>待你处理</span><span class="bad">3 条</span></div>
+        <div class="ctxRow"><span>空档</span><span>5 条</span></div>
+      </div></div>
+      <div class="ctxSec"><div class="ctxT">本对话改动</div>
+      <div class="ctxCard"><div class="chg"><span class="tm">18:05</span><span class="ct">小红书 <b>11-12 → 11-13</b><br><i>12:30 不变</i></span></div></div></div>`;
+    return;
+  }
+  const x = CTX[c.acct], p = PLAT[c.acct];
+  const pct = Math.round(x.done / x.target * 100);
+  const mine = c.acct === 'tt'
+    ? `<div class="chg"><span class="tm">09:13</span><span class="ct"><b>5 条</b>档期待确认<br><i>3 已有稿 · 2 待写 · 未写库</i></span></div>`
+
+    : c.acct === 'zh'
+      ? `<div class="chg"><span class="tm">昨天</span><span class="ct">发布时段 <b>21:30 → 22:15</b><br><i>试运行 2 周</i></span></div>`
+      : `<div class="chg"><span class="tm">08:41</span><span class="ct">发布任务 <b>已挂起</b><br><i>等你扫码</i></span></div>`;
+  box.innerHTML = `
+    <div class="ctxSec">
+      <div class="ctxT">当前账号</div>
+      <div class="ctxCard">
+        <div class="ctxAcct"><div class="av" style="background:` + p.color + `">` + p.av + `</div>
+          <div><div class="nm">` + NAME[c.acct] + `</div><div class="mt">` + p.name + `</div></div></div>
+        <div class="ctxRow"><span>本周目标</span><span>` + x.done + `/` + x.target + ` 篇</span></div>
+        <div class="ctxBar"><i style="width:` + pct + `%"></i></div>
+        <div class="ctxRow"><span>空档</span><span>` + x.empty + ` 个</span></div>
+        <div class="ctxRow"><span>登录态</span><span class="` + (x.login === 'ok' ? 'ok' : 'bad') + `">` + (x.login === 'ok' ? '正常' : '已过期') + `</span></div>
+        <div class="ctxRow"><span>自动发布</span><span>` + x.at + `</span></div>
+        <div class="ctxRow"><span>封面要求</span><span>` + x.rule + `</span></div>
+      </div>
+    </div>
+    <div class="ctxSec">
+      <div class="ctxT">本对话改动</div>
+      <div class="ctxCard">` + mine + `
+        <div class="ctxEmpty" style="margin-top:7px">对话里点「确认」才写库，未确认的不落任何改动。</div>
+      </div>
+    </div>
+    <div class="ctxSec">
+      <div class="ctxT">这个账号能做什么</div>
+      <div class="ctxCard" style="font-size:11.5px;color:var(--ink2);line-height:1.95">
+        排 / 改发布节奏<br>挑稿、催稿、直接写成稿<br>查数据并解释原因<br>调策略（时段、标题、选题）<br>手动触发或撤回发布
+      </div>
+    </div>`;
+}
+
+/* ---- 快捷意图 ---- */
+function quickChips(){
+  const c = cur();
+  const byAcct = {
+    tt: ['这周头条排 5 篇，晚上 8 点', '这周还有几篇没到位', '把周五那条挪到周六', '看下最近阅读'],
+    zh: ['知乎最近阅读为什么掉了', '把发布时段改到 22:15', '这周还差几篇', '标题都压到 18 字内'],
+    wx: ['双十一那篇能发吗', '登录过期怎么处理', '这周公众号还差几篇'],
+    xhs: ['这周小红书排 6 篇', '中午 12:30 还是晚上发好', '看下最近的笔记数据'],
+    dy: ['抖音这周排几条', '视频素材还没有，先存草稿'],
+    all: ['这周三平台别撞题材', '本周整体还差几篇', '下周怎么排'],
+  };
+  const list = byAcct[c.acct] || ['这周排 5 篇'];
+  return list.map(t => `<button class="qChip" onclick="ask(this.dataset.t)" data-t="` + t + `">` + t + `</button>`).join('');
+}
+
+/* ---- 发送 ---- */
+const ta = document.getElementById('ta');
+function ask(t){ ta.value = t; ta.focus(); sendMsg(); }
+
+function sendMsg(){
+  const t = ta.value.trim();
+  if (t === '') return;
+  const c = cur();
+  c.msgs.push({ role:'u', time:'刚刚', text: t.replace(/</g, '&lt;') });
+  ta.value = ''; ta.style.height = 'auto';
+  renderMsgs();
+  setTimeout(() => {
+    c.msgs.push(reply(c, t));
+    c.last = t.length > 26 ? t.slice(0, 26) + '…' : t;
+    c.unread = 0;
+    renderMsgs(); renderThreads();
+  }, 460);
+}
+
+/** 关键词路由：真实实现里是模型 + 工具调用，这里只保证"每种意图都有落点"。
+ *  顺序即优先级：先认「策略」，再认「改期」，最后才是「重排」——
+ *  「把发布时段改到 22:15」应该出策略卡，而不是被当成挪一条。
+ */
+function reply(c, t){
+  // 1) 看数据
+  if (/数据|阅读|表现|效果|掉了/.test(t)){
+    return { role:'a', time:'刚刚', text:'拉了最近 7 篇的数据，趋势是这样：',
+      card:{ type:'data', title:'近 7 篇表现', bars:[
+          {h:100,s:'1.21w'},{h:91,s:'1.10w'},{h:81,s:'0.98w'},{h:60,s:'0.72w'},
+          {h:55,s:'0.66w',hi:true},{h:59,s:'0.71w',hi:true},{h:56,s:'0.68w',hi:true}],
+        foot:'近 3 篇连续掉档',
+        nums:[{k:'篇均阅读',v:'6800',d:'-44%'},{k:'周环比',v:'-18%',d:''},{k:'完读率',v:'31%',d:'-6pt'}] } };
+  }
+  // 2) 调策略（时段 / 标题 / 长期规则）
+  if (/策略|规则|标题|时段/.test(t)){
+    return { role:'a', time:'刚刚', text:'这条我建议改成规则，而不是只改一次 —— 规则会跟着以后每条计划走：',
+      card:{ type:'strategy', id:'s' + Date.now(), state:'pending', title:'策略调整 · 待确认',
+        rows:[
+          { k:'发布时段', old:'21:30', now:'22:15', why:'对齐活跃峰值' },
+          { k:'标题长度', old:'27 字', now:'≤ 18 字', why:'移动端不截断' },
+        ],
+        foot:'试运行 2 周，随时可回滚',
+        acts:[ {t:'就按这个改', cls:'primary', fn:'confirmStrategy'}, {t:'只改时间', fn:'strategyTimeOnly'}, {t:'先试三天', fn:'strategyThreeDays'} ] } };
+  }
+  // 3) 挪期 / 改时间：单条改动也走同一张可确认卡片，不直接写库
+  if (/挪|改到|调到|换成/.test(t)){
+    return { role:'a', time:'刚刚', text:'可以。改这一条就行，文章和账号都不动：',
+      card:{ type:'proposal', id:'m' + Date.now(), state:'pending', title:'改期 · 1 条',
+        rows:[ { on:true, when:'周六 20:00', title:'手机充电越充越慢（原周四 20:00）', src:'只挪时间' } ],
+        sum:'1 条挪期 · 内容不变',
+        acts:[ {t:'确认挪期', cls:'primary', fn:'confirmProposal'}, {t:'改到 21:00', fn:'shiftAll'}, {t:'算了', fn:'dismissProposal'} ] } };
+  }
+  // 4) 故障排查
+  if (/没发|发不出|失败|自动/.test(t)){
+    return { role:'a', time:'刚刚', text:'查了队列：这个账号没有失败记录，最近 3 次都是自动发出去的。如果你指的是某篇具体文章，把标题发我，我单独查那一条。' };
+  }
+  // 5) 立刻发布
+  if (/发|发布/.test(t)){
+    return { role:'a', time:'刚刚', text:'可以，这条现在就能发（约 40 秒）。要我直接发，还是先给你看一眼预览？',
+      card:{ type:'ask', opts:['直接发','先看预览'] } };
+  }
+  // 6) 排期
+  if (/排|节奏|档期|几篇/.test(t)){
+    return { role:'a', time:'刚刚', text:'好，我先看现状再给方案 —— 本周目标 5 篇、已发 2 篇、还有 1 个空档。按你说的重排一版：',
+      card:{ type:'proposal', id:'p' + Date.now(), state:'pending', title:'重排方案 · 待确认',
+        rows:[
+          { on:true, when:'今天 20:00', title:'电脑蓝屏代码怎么看？', src:'已有稿' },
+          { on:true, when:'周三 20:00', title:'2026 千元机怎么选（3 款真香）', src:'已有稿' },
+          { on:true, when:'周五 21:00', title:'手机充电越充越慢，是线的问题吗', src:'已有稿' },
+          { on:true, when:'周六 11:00', title:'双十一之后还值得买的三件', src:'新写 · 约 6 分钟' },
+        ],
+        sum:'4 条 · 3 稿已有 · 1 篇待写',
+        acts:[ {t:'确认写入', cls:'primary', fn:'confirmProposal'}, {t:'全部改到 20:30', fn:'shiftAll'}, {t:'只要工作日', fn:'weekdayOnly'} ] } };
+  }
+  return { role:'a', time:'刚刚', text:'收到。我能直接动数据（排期 / 改编排 / 触发发布），也能只先给方案 —— 你说「就这样」我才写库。要不要先从「这周怎么排」开始？' };
+}
+
+/* ---- 初始化 ---- */
+document.getElementById('tlTabs').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  leftTab = b.dataset.ltab;
+  document.querySelectorAll('#tlTabs button').forEach(x => x.classList.toggle('on', x === b));
+  renderThreads();
+});
+document.getElementById('sendBtn').addEventListener('click', sendMsg);
+ta.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); sendMsg(); }
+});
+ta.addEventListener('input', () => {
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(88, ta.scrollHeight) + 'px';
+});
+
+openChat('tt');
+
+</script>
+</body>
+</html>

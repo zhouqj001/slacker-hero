@@ -413,6 +413,65 @@ function whenLabel(ts: number): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+/* ── 对话留痕（按账号的会话流水，存 global KV）────────────────────────── */
+
+/** 每个账号最多留多少条。这是操作日志，不是资料库——留多了只会让 global 变胖。 */
+const CHAT_MAX_MESSAGES = 120
+
+function chatThreadKey(accountId: string): string {
+  return `chat:thread:${accountId}`
+}
+
+/** 一条对话消息。`card` 是**当时的快照**，之后计划再变也不回写历史。 */
+interface ChatMessageRec {
+  id: string
+  role: 'user' | 'assistant' | 'system'
+  at: number
+  text: string
+  card?: unknown
+}
+
+/** 读回一份会话；形状不认识就当空会话，不把脏数据往前端送。 */
+function readChatThread(raw: unknown): { messages: ChatMessageRec[]; updatedAt: number | null } {
+  const rec = raw as { messages?: unknown; updatedAt?: unknown } | undefined
+  if (rec === undefined || rec === null || !Array.isArray(rec.messages)) {
+    return { messages: [], updatedAt: null }
+  }
+  return {
+    messages: sanitizeChatMessages(rec.messages),
+    updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : null,
+  }
+}
+
+/**
+ * 前端推上来的消息一律重新筛一遍：字段不认识就丢，长度设上限。
+ * 这里是唯一写入口，脏数据进不来；卡片只做大小限制，形状由前端自己解释
+ * （后端不解析卡片语义，免得每加一种卡片都要改后端）。
+ */
+function sanitizeChatMessages(list: unknown[]): ChatMessageRec[] {
+  const out: ChatMessageRec[] = []
+  for (const it of list) {
+    const m = it as Partial<ChatMessageRec> | null
+    if (m === null || typeof m !== 'object') continue
+    if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'system') continue
+    const text = typeof m.text === 'string' ? m.text.trim() : ''
+    if (text === '' && m.card === undefined) continue
+    const at = typeof m.at === 'number' && Number.isFinite(m.at) ? m.at : Date.now()
+    const id = typeof m.id === 'string' && m.id !== '' ? m.id : `m_${at}_${out.length}`
+    const card = m.card === undefined ? undefined : JSON.parse(JSON.stringify(m.card)) as unknown
+    const size = card === undefined ? 0 : JSON.stringify(card).length
+    out.push({
+      id,
+      role: m.role,
+      at,
+      text: text.slice(0, 4000),
+      // 卡片过大的（比如整份提案带几十条档期）就只留一句说明，别把 global 撑爆
+      card: size > 6000 ? { type: 'note', text: '这次的具体条目已超出留痕上限，可在发布节奏里查看当前状态' } : card,
+    })
+  }
+  return out.slice(-CHAT_MAX_MESSAGES)
+}
+
 /**
  * 校验模型提案：周期/目标/时段合法、keep 与 remove 逐条可查且恰好覆盖本期全部档期、
  * remove 只能是待排槽、「本期已发 + 保留」不得超目标。任一不满足都返回中文错误（PROPOSAL_INVALID），
@@ -2394,6 +2453,47 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
   }
 
   /**
+   * GET/POST /api/media/chat/thread — 某个账号的对话流水（读 / 覆盖写）。
+   *
+   * 为什么存在：`plan/chat` 只把**会话句柄**存在账号上，消息本身活在前端内存里，
+   * 一换页、一刷新、一换端就全没了，用户没法回头看「我什么时候让它改过时段」。
+   * 这里把消息流水落到 global KV，前端每次变更整份推上来（幂等覆盖，不做增量合并——
+   * 增量合并要处理乱序与重复，收益不值那个复杂度）。
+   *
+   * 上限 `CHAT_MAX_MESSAGES` 条，超出从最老的截断：这是操作日志，不是资料库。
+   */
+  const chatThread: ConnectionFetchRoute = {
+    path: `${ROUTE_PREFIX}/chat/thread`,
+    methods: ['GET', 'POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const url = new URL(request.url)
+      const body = request.method === 'POST'
+        ? await readJson<{ accountId?: string; messages?: unknown }>(request)
+        : null
+      const accountId = (body?.accountId ?? url.searchParams.get('accountId') ?? '').trim()
+      if (accountId === '') {
+        return json({ ok: false, code: 'INVALID_REQUEST', message: 'accountId 必填' }, 400)
+      }
+      const key = chatThreadKey(accountId)
+      if (request.method === 'GET') {
+        const g = domain.global.get() as Record<string, unknown>
+        const rec = readChatThread(g[key])
+        return json({ ok: true, data: rec })
+      }
+      if (!Array.isArray(body?.messages)) {
+        return json({ ok: false, code: 'INVALID_REQUEST', message: 'messages 必须是数组' }, 400)
+      }
+      const messages = sanitizeChatMessages(body.messages as unknown[])
+      const g: Record<string, unknown> = { ...(domain.global.get() as Record<string, unknown>) }
+      if (messages.length === 0) delete g[key]
+      else g[key] = { messages, updatedAt: Date.now() }
+      await domain.global.set(g)
+      return json({ ok: true, data: { saved: messages.length } })
+    },
+  }
+
+  /**
    * POST /api/media/plan/apply — 把「对话规划」确认后的整期提案原子落库。
    * body: { accountId, period, target, slots, removePlanIds[] }
    * 顺序：删待排槽 → 存发布目标 → 物化新增档期。幂等：重复提交同一提案不会重复生成
@@ -3686,6 +3786,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     articles, articleSave, articleDelete, articleApprove, articleRewrite, articleIllustrate, articleGenerate,
     articleAsset, asset, assetGenerate, assetsListRoute(domain), content,
     plan, planSave, planSlots, planChat, planChatReset, planApply, planApprove, planRun, planDelete,
+    chatThread,
     publishManual,
     openExternalUrl,
     review, reviewSave, reviewSync,
