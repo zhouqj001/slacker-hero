@@ -79,6 +79,14 @@ interface PlanChatData {
   baseline?: number
 }
 
+/** `/chat/ask` 的返回：模型拿着账号现状说的话，或明确失败。 */
+interface AskData {
+  reply: string | null
+  fail?: { code: string; message: string }
+  sessionId?: string | null
+  baseline?: number
+}
+
 /** 跨账号会话的固定 id。 */
 const GLOBAL_ID = 'all'
 
@@ -224,10 +232,20 @@ function parseSlotChange(text: string): string | null {
 function classify(text: string): 'why' | 'data' | 'publish' | 'plan' | 'unknown' {
   if (/为什么.*(没发|不发|失败)|没发出去|发不出|没发成|失败|报错/.test(text)) return 'why'
   // 「还差几篇」问的是数，不是让我重排——必须先于 篇/排 判成 data
-  if (/还差|差几篇|几篇没|进度|数据|阅读|表现|效果|涨|掉|粉丝|多少/.test(text)) return 'data'
+  if (/还差|差几篇|几篇没|发了几篇|发了几条|发几篇|已经发了|进度|数据|阅读|表现|效果|涨|掉|粉丝|多少/.test(text)) return 'data'
   if (/现在发|立刻发|马上发|帮我发|直接发|发布这篇/.test(text)) return 'publish'
   if (/排|节奏|档期|几篇|时段|篇|时间/.test(text)) return 'plan'
   return 'unknown'
+}
+
+/**
+ * 这句话是不是在「要主张」而不只是「要数字」。
+ *
+ * 「还差几篇」是查数，数据卡最快最准；「还差几篇，怎么补」要的是判断，数据卡答不了。
+ * 这类词一旦出现，整句交给模型——它手里有同一份数字，能连着给出下一步。
+ */
+function wantsAdvice(text: string): boolean {
+  return /怎么|如何|建议|该不该|要不要|值不值|你觉得|你看|帮我看看|帮我分析|分析一下|为什么|要不然|该怎么|有什么问题|有没有问题|怎么样/.test(text)
 }
 
 /** 发布档位的三句话——UI 只认这三句，别的地方不要再各写一套。 */
@@ -443,31 +461,40 @@ export function TalkPage(props: {
     setBusy(true)
     try {
       const intent = classify(text)
+      const advice = wantsAdvice(text)
+      // 分流顺序就是「确定 → 不确定」：能解析成动作的先做（快且准），
+      // 求建议的交给模型，纯问数的给数据卡，最后才是兜底。
+      const slot = parseSlotChange(text)
+      const movable = movableNow()
+      const mv = account === undefined ? { kind: 'none' as const } : parseMove(text, { now: Date.now(), plans: movable })
       if (isGlobal) {
-        await replyGlobal(intent, text)
+        await replyGlobal(intent, text, advice)
       } else if (intent === 'why') {
         await replyWhy()
-      } else if (intent === 'data') {
-        await replyData()
       } else if (intent === 'publish') {
         await replyPublish()
-      } else if (parseSlotChange(text) !== null) {
+      } else if (slot !== null) {
         // 「发布时段改到 22:15」是改规则，不是改某一条——先于单条改期判，
         // 否则会被 parseMove 当成「把某条挪到 22:15」。
-        await replyStrategy(parseSlotChange(text) as string)
-      } else {
+        await replyStrategy(slot)
+      } else if (mv.kind !== 'none') {
         // 「挪一条」优先于整期重排：改期是确定的（一条计划、一个新时间），
         // 不该为了它把整期交给模型重算一遍。整期的话术由 parseMove 内部挡掉。
-        const movable = movableNow()
-        const mv = account === undefined ? { kind: 'none' as const } : parseMove(text, { now: Date.now(), plans: movable })
-        if (mv.kind !== 'none') await replyMove(mv)
-        else if (intent === 'plan') await replyPlan(text)
-        else if (movable.length === 0 && /挪|移|改到|改成|调到|提前|推迟|延后/.test(text)) {
-          // 说了要挪但一条都没有：别回「接不住」，直接说清是没档期可挪。
-          push([{ role: 'assistant', text: '这个账号现在没有可挪的档期（本期还没排，或者都已经发出去了）。先在「发布节奏」里排几条，或者直接说「这周排 5 篇，晚上 8 点」。' }])
-        } else {
-          push([{ role: 'assistant', text: '这件事我还接不住。现在能做的是：排/改发布节奏、把某一条挪个时间、改默认发布时段、看这周的数字、把某条发出去、查为什么没发出去。换个说法说其中一件，我立刻办。' }])
-        }
+        await replyMove(mv)
+      } else if (movable.length === 0 && /挪|移|改到|改成|调到|提前|推迟|延后/.test(text)) {
+        // 说了要挪但一条都没有：别回「接不住」，直接说清是没档期可挪。
+        push([{ role: 'assistant', text: '这个账号现在没有可挪的档期（本期还没排，或者都已经发出去了）。先在「发布节奏」里排几条，或者直接说「这周排 5 篇，晚上 8 点」。' }])
+      } else if (advice) {
+        // 「还差几篇？怎么补」这种，数据卡答得了前半句、答不了后半句——整句交给模型，
+        // 它手里有同样的数字，还能把「缺什么、先补哪个」一起说清。
+        await replyAsk(text)
+      } else if (intent === 'data') {
+        await replyData()
+      } else if (intent === 'plan') {
+        await replyPlan(text)
+      } else {
+        // 认不出固定动作不等于接不住：交给模型，它拿着这个账号的真实现状回答
+        await replyAsk(text)
       }
     } catch (e) {
       push([{ role: 'assistant', text: `没办成：${e instanceof Error ? e.message : String(e)}` }])
@@ -537,7 +564,7 @@ export function TalkPage(props: {
       role: 'assistant',
       text: published === 0 && target === 0
         ? '这个账号还没定发布目标，所以「差几篇」算不出来。先说一句「这周想发几篇、大概几点」，我出提案顺便把目标定下来。'
-        : `${account.periodLabel ?? '本期'}目标 ${target} 篇，已发出 ${published} 篇。下面是未来 7 天的档期分布——柱子上是「有稿的」条数，空档没算进去。`,
+        : `${account.periodLabel ?? '本期'}目标 ${target} 篇，已发出 ${published} 篇。下面是未来 7 天的档期分布——柱子上是「有稿的」条数，空档没算进去；「还缺稿」扣掉了已排好、还没到点发的。`,
       card: {
         type: 'data',
         title: `${account.displayName} · ${account.periodLabel ?? '本期'}`,
@@ -545,7 +572,7 @@ export function TalkPage(props: {
         nums: [
           { k: '已发出', v: `${published}` },
           { k: '目标', v: target === 0 ? '未设' : `${target}` },
-          { k: '还差', v: target === 0 ? '—' : `${gap}` },
+          { k: '还缺稿', v: target === 0 ? '—' : `${gap}` },
         ],
         foot: empty > 0
           ? `还有 ${empty} 个空档：占了时段没选文章，到点也发不出去`
@@ -726,9 +753,41 @@ export function TalkPage(props: {
     }
   }
 
+  /**
+   * 兜底问诊：不是任何一个固定动作的话，交给模型（dsh 会话）回答。
+   *
+   * 为什么必须走模型而不是再写一段模板：用户问「你看一下当前这个账号」，模板只能回
+   * 「我接不住」——可他手上明明有这个账号的全部真实数据。这类开放式问句的**问法**是
+   * 无穷的，只有模型接得住；而数据是有限且真实的，所以由服务端把现状快照塞进 prompt，
+   * 模型只负责解释、判断、给建议，不碰任何写操作。
+   */
+  const replyAsk = async (text: string): Promise<void> => {
+    const history = messages
+      .filter(m => (m.role === 'user' || m.role === 'assistant') && m.text.trim() !== '')
+      .slice(-8)
+      .map(m => ({ role: m.role as 'user' | 'assistant', text: m.text }))
+    history.push({ role: 'user', text })
+    const res = await apiPostRaw<AskData>('/api/media/chat/ask', { accountId: cur, messages: history })
+    if (!res.ok) {
+      push([{ role: 'assistant', text: `没问成：${res.message ?? '请求失败'}${res.code === 'NO_SESSION' ? '（dsh 会话服务没就绪，重启后再试）' : ''}` }])
+      return
+    }
+    const data = res.data
+    if (data?.fail) {
+      push([{ role: 'assistant', text: data.fail.message }])
+      return
+    }
+    const reply = data?.reply?.trim() ?? ''
+    if (reply === '') {
+      push([{ role: 'assistant', text: '模型这次没回话，再说一遍试试。' }])
+      return
+    }
+    push([{ role: 'assistant', text: reply }])
+  }
+
   /** 全局会话：只给跨账号视角，不代替某个账号做具体动作。 */
-  const replyGlobal = async (intent: string, text: string): Promise<void> => {
-    if (intent === 'data' || intent === 'unknown') {
+  const replyGlobal = async (intent: string, text: string, advice: boolean): Promise<void> => {
+    if (intent === 'data' && !advice) {
       const total = accounts.reduce((n, a) => n + (a.periodPublished ?? 0), 0)
       const target = accounts.reduce((n, a) => n + (a.cadence?.target ?? 0), 0)
       const empty = plans.filter(p => p.articleId === null && p.state !== 'published').length
@@ -736,6 +795,11 @@ export function TalkPage(props: {
         role: 'assistant',
         text: `跨 ${accounts.length} 个账号看：本期已发出 ${total} 篇${target > 0 ? ` / 目标 ${target}` : ''}，档期里还有 ${empty} 个空档。具体到某个账号的写法偏好和排期，切到那个账号的对话里说。`,
       }])
+      return
+    }
+    if (intent === 'unknown' || advice) {
+      // 开放式问句照样交给模型，只是快照换成跨账号汇总视图
+      await replyAsk(text)
       return
     }
     push([{ role: 'assistant', text: `跨账号只处理撞题材、整体节奏这类事；「${text.slice(0, 12)}」这种具体操作请切到对应账号的对话——切过去上下文才不会串。` }])

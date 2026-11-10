@@ -104,6 +104,16 @@ export const AccountSchema = z.object({
     sessionId: z.string(),
     baseline: z.number().int().nonnegative(),
   }).optional(),
+  /**
+   * 闲聊/问诊的 dsh 会话句柄，与 `planChat` 分开存。
+   *
+   * 两条会话的 baseline 是「各自已经跑过几个回合」的计数，共用一个槽会互相把对方的
+   * 回合数当成本会话的历史帧，结果要么读不到回答、要么串上一轮的话。
+   */
+  talkChat: z.object({
+    sessionId: z.string(),
+    baseline: z.number().int().nonnegative(),
+  }).optional(),
 })
 
 /** 账号下的单条作品及其表现（作品管理列表采集而来）。 */

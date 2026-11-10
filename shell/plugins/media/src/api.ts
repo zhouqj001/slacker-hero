@@ -36,6 +36,7 @@ import {
   type PlanChatSnapshot,
   type PlanProposal,
 } from './llm.ts'
+import { buildTalkAskPrompts, type TalkAskSnapshot } from './talk-ask.ts'
 import { refreshHotspots, scoreHotspot, scoreHotspotsBatch, type Persona } from './topics.ts'
 import { buildStatsSentence, computeStats } from './review.ts'
 import { accountBrief, personaAlignment } from './alignment.ts'
@@ -411,6 +412,163 @@ function plansInPeriod(domain: MediaDomain, accountId: string, period: 'week' | 
 function whenLabel(ts: number): string {
   const d = new Date(ts)
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/* ── 对话问诊：账号现状快照（只读，喂给模型）──────────────────────────── */
+
+const WEEK_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
+
+/** 带周几的时间——模型要靠这个把「周六」落到具体哪天。 */
+function talkWhen(ts: number): string {
+  const d = new Date(ts)
+  return `${d.getMonth() + 1}/${d.getDate()} ${WEEK_CN[d.getDay()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+const TALK_STATE_CN: Record<PlanRec['state'], string> = {
+  planned: '已排期（还没配文章）',
+  'pending-review': '等审稿',
+  approved: '已批准待发',
+  publishing: '正在发',
+  published: '已发出',
+  failed: '发失败了',
+  degraded: '要人工处理',
+  skipped: '已跳过',
+}
+
+const TALK_MODE_CN: Record<PublishMode, string> = {
+  draft: '只导出草稿，程序不碰平台',
+  semi: '半自动，稿子填好后等你点最后一下',
+  full: '全自动，到点程序自己代点发布',
+}
+
+/** 千分位；undefined 一律不写 0——「没这个口径」和「真的是 0」不是一回事。 */
+function numText(n: number | undefined): string | null {
+  return typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString('zh-CN') : null
+}
+
+function profileMetrics(profile: Account['profile'] | undefined): string[] {
+  if (!profile) return []
+  const out: string[] = []
+  const push = (label: string, v: number | undefined, unit = ''): void => {
+    const t = numText(v)
+    if (t !== null) out.push(`${label}：${t}${unit}`)
+  }
+  push('粉丝总数', profile.fansTotal)
+  push('总阅读/播放', profile.readsTotal)
+  push('昨日展现', profile.showsYesterday)
+  push('昨日阅读', profile.readsYesterday)
+  push('近 30 天收益', profile.income30d, ' 元')
+  push('信用分', profile.creditScore)
+  if (profile.warnings && profile.warnings.length > 0) out.push(`平台风控提示：${profile.warnings.join('；')}`)
+  return out
+}
+
+/**
+ * 拼一份「模型能读的现状」。
+ *
+ * `account === null` 是跨账号视图（左栏「全局」会话），只给汇总，不给具体操作建议——
+ * 具体到一个账号的改动必须切到那个账号的对话里做，否则上下文会串。
+ */
+function talkSnapshotOf(
+  domain: MediaDomain,
+  account: Account | null,
+  autoRelease: boolean,
+): TalkAskSnapshot {
+  const now = new Date()
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const allPlans = [...domain.table('plan').entries()].map(([, v]) => v)
+  const titleOf = (p: PlanRec): string =>
+    p.articleId === null
+      ? (p.topic !== null && p.topic !== '' ? `选题「${p.topic}」（还没写稿）` : '空档（还没选文章）')
+      : `《${domain.table('article').get(p.articleId)?.title ?? '文章已删除'}》`
+
+  if (account === null) {
+    const peers = [...domain.table('account').entries()].map(([, a]) => {
+      const period = a.cadence?.period ?? 'week'
+      const pub = publishedInPeriod(domain, a.id, period)
+      const plans = allPlans.filter(p => p.accountId === a.id && p.scheduledAt >= dayStart)
+      const empty = plans.filter(p => p.articleId === null).length
+      const mode = (() => {
+        const ad = getAdapter(a.platform)
+        return ad ? TALK_MODE_CN[modeOf(ad.publishMode, autoRelease)] : '这个平台还没接自动发布'
+      })()
+      return `${a.displayName}（${PLATFORM_OPTIONS.find(o => o.id === a.platform)?.label ?? a.platform}｜${a.status === 'active' ? '登录正常' : '登录失效'}）：${periodStart(period).label}已发 ${pub} 篇${a.cadence?.target ? ` / 目标 ${a.cadence.target}` : ' / 未设目标'}，往后还有 ${plans.length} 个档期（${empty} 个空档）；${mode}`
+    })
+    return {
+      accountName: '全部账号',
+      platformLabel: '多平台',
+      statusLine: '跨账号汇总视图',
+      today: `${todayKey()} ${WEEK_CN[now.getDay()]}`,
+      now: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
+      periodLabel: '本周',
+      target: 0,
+      published: 0,
+      emptySlots: allPlans.filter(p => p.articleId === null && p.scheduledAt >= dayStart).length,
+      slots: [],
+      pillars: [],
+      upcoming: [],
+      works: [],
+      metrics: [],
+      peers,
+      lastFailure: null,
+    }
+  }
+
+  const period = account.cadence?.period ?? 'week'
+  const upcoming = allPlans
+    .filter(p => p.accountId === account.id && p.scheduledAt >= dayStart)
+    .sort((a, b) => a.scheduledAt - b.scheduledAt)
+    .slice(0, 12)
+    .map(p => ({ when: talkWhen(p.scheduledAt), what: titleOf(p), state: TALK_STATE_CN[p.state] }))
+
+  const works = [...domain.table('account_work').entries()]
+    .map(([, w]) => w)
+    .filter(w => w.accountId === account.id)
+    .sort((a, b) => (b.publishedAt ?? b.capturedAt) - (a.publishedAt ?? a.capturedAt))
+    .slice(0, 5)
+    .map(w => ({
+      title: w.title,
+      shows: w.shows ?? null,
+      reads: w.reads ?? null,
+      extra: w.likes !== undefined ? `点赞 ${w.likes}` : '',
+    }))
+
+  const lastFail = [...domain.table('publish').entries()]
+    .map(([, r]) => r)
+    .filter(r => r.accountId === account.id && r.state === 'failed')
+    .sort((a, b) => (b.publishedAt ?? 0) - (a.publishedAt ?? 0))[0]
+
+  const login = account.status === 'active'
+    ? '登录态正常'
+    : account.status === 'expired' ? '登录态已失效（要重新扫码）' : '账号已停用'
+  const ad = getAdapter(account.platform)
+  const mode = ad ? TALK_MODE_CN[modeOf(ad.publishMode, autoRelease)] : '这个平台还没接自动发布'
+
+  return {
+    accountName: account.displayName,
+    platformLabel: PLATFORM_OPTIONS.find(o => o.id === account.platform)?.label ?? account.platform,
+    statusLine: `${login}；发布档位：${mode}`,
+    today: `${todayKey()} ${WEEK_CN[now.getDay()]}`,
+    now: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
+    periodLabel: periodStart(period).label,
+    target: account.cadence?.target ?? 0,
+    published: publishedInPeriod(domain, account.id, period),
+    emptySlots: upcoming.filter(u => u.what.startsWith('空档')).length,
+    slots: account.cadence?.slots ?? [],
+    pillars: account.pillars ?? [],
+    upcoming,
+    works,
+    metrics: profileMetrics(account.profile),
+    peers: [],
+    lastFailure: lastFail
+      ? (() => {
+        // publish 表只记 planId：失败的是哪一篇要绕回 plan 才拿得到
+        const pid = domain.table('plan').get(lastFail.planId)?.articleId ?? null
+        const art = pid === null ? null : domain.table('article').get(pid)
+        return `${whenLabel(lastFail.publishedAt ?? 0)} 《${art?.title ?? '某篇'}》：${lastFail.error ?? '没留错误信息'}`
+      })()
+      : null,
+  }
 }
 
 /* ── 对话留痕（按账号的会话流水，存 global KV）────────────────────────── */
@@ -2494,6 +2652,120 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
   }
 
   /**
+   * POST /api/media/chat/ask — 对话里「不是任何一个固定动作」的那部分：问诊、解释、建议。
+   *
+   * 为什么要有这条：`/plan/chat` 只管排期，别的问句全被前端关键词路由挡住，回一句
+   * 「这件事我还接不住」——可它手上明明有这个账号的全部真实数据。用户问「你看一下
+   * 当前这个账号」，该得到的是现状，不是一句无能声明。
+   *
+   * 走 dsh 会话（复用 dsh 的模型与凭据，会话在 dsh 会话列表里可见），把账号现状快照
+   * 注入 system prompt。**这条路由不写任何业务数据**：模型只能解释与建议，要动就让用户
+   * 说一句能执行的话，回到前端走确定性动作卡并让他确认。这样不会出现「模型说改好了、
+   * 库里其实没动」——那比不回答坏得多。
+   *
+   * accountId 传 `all` 是跨账号视图（左栏「全局」会话）。
+   */
+  const chatAsk: ConnectionFetchRoute = {
+    path: `${ROUTE_PREFIX}/chat/ask`,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const body = await readJson<{
+        accountId?: string
+        messages?: { role?: string; text?: string }[]
+        sessionId?: string
+        baseline?: number
+      }>(request)
+      const accountId = typeof body?.accountId === 'string' ? body.accountId.trim() : ''
+      if (accountId === '') {
+        return json({ ok: false, code: 'INVALID_REQUEST', message: 'accountId 必填' }, 400)
+      }
+      const cross = accountId === 'all'
+      const account = cross ? null : (domain.table('account').get(accountId) ?? null)
+      if (!cross && account === null) {
+        return json({ ok: false, code: 'ACCOUNT_NOT_FOUND', message: `账号 ${accountId} 不存在` }, 404)
+      }
+      const messages: NlTurn[] = (Array.isArray(body?.messages) ? body.messages : [])
+        .filter((t): t is { role: 'user' | 'assistant'; text: string } =>
+          (t?.role === 'user' || t?.role === 'assistant') && typeof t?.text === 'string' && t.text.trim() !== '')
+        .map(t => ({ role: t.role, text: t.text.trim() }))
+      const last = messages[messages.length - 1]
+      if (!last || last.role !== 'user') {
+        return json({ ok: false, code: 'INVALID_REQUEST', message: '最后一条消息必须是用户的输入' }, 400)
+      }
+      const ctrl = (ctx as unknown as { sessionController?: MediaSessionController }).sessionController
+      if (!ctrl?.create) {
+        return json({ ok: false, code: 'NO_SESSION', message: 'dsh 会话服务未就绪，请重启后重试' }, 409)
+      }
+
+      const snapshot = talkSnapshotOf(domain, account, effectiveAutoRelease(domain, config))
+      const { system, user } = buildTalkAskPrompts(snapshot, last.text, messages.slice(0, -1))
+      const promptText = [
+        system, '', '---', '',
+        user, '',
+        '【输出要求】直接把回答作为你的回复输出；不要写入文件、不要调用任何工具、不要输出执行计划。',
+      ].join('\n')
+
+      // 会话语柄：账号存 `talkChat` 槽，跨账号存 global KV（键 `chat:talk:all`）。
+      // 与 planChat 分开存——两边 baseline 各算各的回合数，混用会读到别人那轮的帧。
+      const talkKey = `chat:talk:${accountId}`
+      const g = domain.global.get() as Record<string, unknown>
+      const stored = cross
+        ? (typeof g[talkKey] === 'object' && g[talkKey] !== null
+          ? (g[talkKey] as { sessionId?: string; baseline?: number })
+          : undefined)
+        : account?.talkChat
+      const reuseId = (typeof stored?.sessionId === 'string' && stored.sessionId !== '' ? stored.sessionId : undefined)
+        ?? (typeof body?.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined)
+      const baseline = typeof stored?.baseline === 'number'
+        ? stored.baseline
+        : (typeof body?.baseline === 'number' && Number.isInteger(body.baseline) && body.baseline >= 0 ? body.baseline : undefined)
+
+      const askOnce = (sessionId?: string) => askSession(ctrl, {
+        title: cross
+          ? '媒体工作台 · 全局问诊'
+          : `媒体工作台 · 问诊 · ${(account?.displayName ?? accountId).slice(0, 16)}`,
+        prompt: promptText,
+        signal: request.signal,
+        sessionId,
+        baseline: sessionId !== undefined ? baseline : undefined,
+      })
+      let asked = await askOnce(reuseId)
+      if (asked.failure !== undefined && reuseId !== undefined && !asked.accepted) {
+        // 持久化的会话可能已随 dsh 重启失效：prompt 没被接受时开新会话重试一次
+        asked = await askOnce(undefined)
+      }
+      if (asked.sessionId !== null) {
+        const saved = { sessionId: asked.sessionId, baseline: asked.baseline }
+        if (cross) {
+          await domain.global.set({ ...(domain.global.get() as Record<string, unknown>), [talkKey]: saved })
+        } else {
+          await domain.table('account').update(accountId, (cur) => ({ ...cur, talkChat: saved }))
+        }
+      }
+      const turn = { sessionId: asked.sessionId, baseline: asked.baseline }
+      if (asked.failure) {
+        return json({
+          ok: true,
+          data: {
+            reply: null,
+            fail: { code: 'LLM_UNAVAILABLE', message: `大模型调用失败：${asked.failure.zh}（${asked.failure.action}）` },
+            ...turn,
+          },
+        })
+      }
+      const reply = asked.text.trim()
+      if (reply === '') {
+        return json({
+          ok: true,
+          data: { reply: null, fail: { code: 'EMPTY_REPLY', message: '模型这轮没说话，再说一遍试试' }, ...turn },
+        })
+      }
+      return json({ ok: true, data: { reply, ...turn } })
+    },
+  }
+
+  /**
    * POST /api/media/plan/apply — 把「对话规划」确认后的整期提案原子落库。
    * body: { accountId, period, target, slots, removePlanIds[] }
    * 顺序：删待排槽 → 存发布目标 → 物化新增档期。幂等：重复提交同一提案不会重复生成
@@ -3787,6 +4059,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     articleAsset, asset, assetGenerate, assetsListRoute(domain), content,
     plan, planSave, planSlots, planChat, planChatReset, planApply, planApprove, planRun, planDelete,
     chatThread,
+    chatAsk,
     publishManual,
     openExternalUrl,
     review, reviewSave, reviewSync,
