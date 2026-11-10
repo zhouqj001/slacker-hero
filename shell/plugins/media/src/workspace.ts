@@ -17,6 +17,7 @@ import * as nodeOs from 'node:os'
 import * as nodePath from 'node:path'
 import type { z } from 'zod'
 import { ArticleSchema, PlanSchema, type MediaDomain } from './domain.ts'
+import { exportFileName } from './export-name.ts'
 
 type ArticleRec = z.infer<typeof ArticleSchema>
 type PlanRec = z.infer<typeof PlanSchema>
@@ -117,6 +118,37 @@ export async function setWorkspaceRoot(domain: MediaDomain, root: string): Promi
 function safeName(name: string): string {
   const cleaned = name.replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim()
   return (cleaned || 'untitled').slice(0, 60)
+}
+
+/**
+ * 把一段文本落成工作文件夹里的文件（对话导出 / 操作记录导出）。
+ *
+ * 为什么不让浏览器直接下：tauri 的 webview 没有实现下载委托，`<a download>` 被点
+ * 是**一声不响、什么都不发生**——用户看到的正是「导出按钮没效果」。所以导出改成后端
+ * 写盘，前端把真实路径回显出来，用户去文件管理器里就能找到。
+ *
+ * 位置：`<root>/导出/<文件名>`；重名不覆盖（追加 -2 -3），因为导出的是一份快照，
+ * 覆盖等于悄无声息地毁掉上一次那份。未设置工作文件夹时抛 `NO_WORKSPACE`，由调用方
+ * 提示用户先去设置——不擅自往主目录里写文件。
+ *
+ * 文件名走 `exportFileName`（纯函数，带单测）：入参来自 HTTP，名字里带 `../` 就能
+ * 写到文件夹外面去，不能直接拼路径。
+ */
+export async function writeExportFile(
+  domain: MediaDomain,
+  filename: string,
+  text: string,
+): Promise<{ rel: string; abs: string }> {
+  const root = workspaceRoot(domain)
+  if (root === '') throw new Error('NO_WORKSPACE')
+  const dir = nodePath.join(root, '导出')
+  await mkdir(dir, { recursive: true })
+  const { base, ext } = exportFileName(filename)
+  const used = new Set(await readdir(dir))
+  let target = `${base}${ext}`
+  for (let i = 2; used.has(target); i += 1) target = `${base}-${i}${ext}`
+  await writeFile(nodePath.join(dir, target), text, 'utf8')
+  return { rel: nodePath.join('导出', target), abs: nodePath.join(dir, target) }
 }
 
 /** 本地日期戳 YYYY-MM-DD。 */

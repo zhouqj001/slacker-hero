@@ -976,6 +976,7 @@ export function MediaStudioPanel(_props: MediaStudioPanelProps): JSX.Element {
                   accounts={accounts}
                   reloadAccounts={loadAccounts}
                   onError={showError}
+                  onToast={showToast}
                   onOpenRhythm={accountId => {
                     setFocusAcct(accountId)
                     setContentTab('rhythm')

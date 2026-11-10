@@ -2192,11 +2192,17 @@
   background: #23293c;
   color: #e3e7f2;
   padding: 9px 18px;
-  border-radius: 999px;
   font-size: 12.5px;
   box-shadow: var(--ms-shadow-elev); /* taste-skill-ignore toast 悬浮 */
   animation: msToastIn 0.2s ease both;
-  white-space: nowrap;
+  /* 单行文案保持胶囊；导出路径这种长句要能折行——nowrap 会把它撑出屏幕、两头都被裁掉。
+     路径里没有空格，必须 break-all 才断得开。 */
+  max-width: min(560px, calc(100vw - 48px));
+  white-space: normal;
+  word-break: break-all;
+  line-height: 1.6;
+  text-align: left;
+  border-radius: 12px;
 }
 @keyframes msToastIn {
   from { opacity: 0; transform: translate(-50%, 8px); }

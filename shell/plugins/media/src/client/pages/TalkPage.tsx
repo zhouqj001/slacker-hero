@@ -193,19 +193,6 @@ function cardText(c: TalkCard): string {
   return c.text
 }
 
-/** 浏览器里下一个文件（导出对话 / 记录用）。 */
-function download(filename: string, text: string, mime = 'text/markdown;charset=utf-8'): void {
-  const blob = new Blob([text], { type: mime })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  setTimeout(() => { URL.revokeObjectURL(url) }, 1000)
-}
-
 const csvCell = (text: string): string => `"${text.replace(/"/g, '""')}"`
 
 /**
@@ -270,10 +257,13 @@ export function TalkPage(props: {
   accounts: Account[]
   reloadAccounts: () => Promise<void> | void
   onError: (msg: string) => void
+  /** 成功提示（导出落到哪个文件这种「做成了，但要告诉你结果」）。不传就退回 onError。 */
+  onToast?: (msg: string) => void
   /** 跳到发布节奏（提案写入后去核对，或要看完整日历）。 */
   onOpenRhythm: (accountId: string) => void
 }): JSX.Element {
-  const { accounts, reloadAccounts, onError, onOpenRhythm } = props
+  const { accounts, reloadAccounts, onError, onToast, onOpenRhythm } = props
+  const notify = onToast ?? onError
   const [cur, setCur] = useState<string>('')
   const [messages, setMessages] = useState<TalkMsg[]>([])
   const [loading, setLoading] = useState(false)
@@ -1000,7 +990,26 @@ export function TalkPage(props: {
     }
   }
 
-  const exportThread = (): void => {
+  /**
+   * 导出 = 交给服务端写进工作文件夹的「导出」目录，再把真实路径说出来。
+   *
+   * 为什么不用 `<a download>`：tauri 的 webview 没有实现下载委托，那个 a 点下去
+   * 是**完全静默**的——用户看到的就是「导出按钮点了没效果」。落到工作文件夹还顺带
+   * 解决了「下载到哪儿了」：路径直接回显，去文件管理器就能拿到。
+   */
+  const exportText = async (filename: string, text: string): Promise<void> => {
+    try {
+      const out = await apiPost<{ rel: string; abs: string }>('/api/media/export', { filename, text })
+      notify(`已导出到 ${out.abs}`)
+    } catch (e) {
+      const code = (e as { code?: string }).code
+      onError(code === 'NO_WORKSPACE'
+        ? '导出要落成本机文件：先在「设置」里选一个工作文件夹，再点导出。'
+        : `导出没成：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const exportThread = async (): Promise<void> => {
     const name = isGlobal ? '全局 · 跨账号' : (account?.displayName ?? '账号')
     const lines: string[] = [`# ${name} · 对话记录`, `导出时间：${new Date().toLocaleString('zh-CN')}`, '']
     for (const m of messages) {
@@ -1010,7 +1019,7 @@ export function TalkPage(props: {
       if (m.card !== undefined) lines.push('', cardText(m.card))
       lines.push('')
     }
-    download(`${name.replace(/[\\/:*?"<>|]/g, '_')}-对话-${new Date().toISOString().slice(0, 10)}.md`, lines.join('\n'))
+    await exportText(`${name}-对话-${new Date().toISOString().slice(0, 10)}.md`, lines.join('\n'))
   }
 
   const copyText = (m: TalkMsg): void => {
@@ -1064,12 +1073,13 @@ export function TalkPage(props: {
 
   const recTotal = recGroups.reduce((n, g) => n + g.items.length, 0)
 
-  const exportRecords = (): void => {
+  const exportRecords = async (): Promise<void> => {
     const keep = records.filter(r => recFilter === '全部' || r.tag === recFilter)
     const csv = ['时间,账号,动作,内容']
       .concat(keep.map(r => [new Date(r.at).toLocaleString('zh-CN'), r.who, r.tag, r.text].map(csvCell).join(',')))
       .join('\n')
-    download(`媒体操作记录-${new Date().toISOString().slice(0, 10)}.csv`, `\ufeff${csv}`, 'text/csv;charset=utf-8')
+    // BOM 不能省：Excel 打开无 BOM 的 UTF-8 CSV 会把中文读成乱码
+    await exportText(`媒体操作记录-${new Date().toISOString().slice(0, 10)}.csv`, `\ufeff${csv}`)
   }
 
   /** 消息按天分段：跨天的会话没有「今天」这条分隔线就会看混。 */
@@ -1186,7 +1196,7 @@ export function TalkPage(props: {
           </Fragment>
         ))}
         <div className={s.talkRecFoot}>
-          <button className={s.btn} type="button" disabled={recTotal === 0} onClick={exportRecords}>
+          <button className={s.btn} type="button" disabled={recTotal === 0} onClick={() => { void exportRecords() }}>
             导出{recFilter === '全部' ? '全部' : recFilter}记录（{recTotal} 条）
           </button>
         </div>
@@ -1329,7 +1339,7 @@ export function TalkPage(props: {
             </span>
           </span>
           <span className={s.talkHeadRight}>
-            <button className={s.btn} type="button" disabled={messages.length === 0} onClick={exportThread}>导出</button>
+            <button className={s.btn} type="button" disabled={messages.length === 0} onClick={() => { void exportThread() }}>导出</button>
             <button className={s.btn} type="button" onClick={() => setLeftTab('records')}>记录</button>
           </span>
         </div>

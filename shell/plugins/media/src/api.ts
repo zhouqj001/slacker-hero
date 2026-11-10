@@ -53,6 +53,7 @@ import {
   setWorkspaceRoot,
   syncWorkspace,
   writeArticleFile,
+  writeExportFile,
   writePlatformFile,
   writePlanFile,
   articlePersona,
@@ -4160,6 +4161,43 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     fetch: async () => json({ ok: true, data: { root: workspaceRoot(domain), suggested: suggestWorkspaceRoot() } }),
   }
 
+  /**
+   * POST /api/media/export — 把前端拼好的一段文本（对话记录 / 操作记录）落到工作文件夹。
+   *
+   * 存在的唯一理由：tauri 的 webview 没实现下载委托，前端 `<a download>` 点了是完全
+   * 静默的（导出按钮「没效果」就是这么来的）。既然文章本来就落在工作文件夹里，导出
+   * 也该落在同一处：`<root>/导出/<文件名>`，并把绝对路径回给前端显示。
+   *
+   * 不写库、不碰业务数据；文本由前端拼（它才知道卡片怎么读）。
+   */
+  const exportFile: ConnectionFetchRoute = {
+    path: `${ROUTE_PREFIX}/export`,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const body = await readJson<{ filename?: string; text?: string }>(request)
+      const filename = typeof body?.filename === 'string' ? body.filename.trim() : ''
+      const text = typeof body?.text === 'string' ? body.text : ''
+      if (filename === '' || text === '') {
+        return json({ ok: false, code: 'INVALID_REQUEST', message: 'filename 与 text 都不能为空' }, 400)
+      }
+      if (workspaceRoot(domain) === '') {
+        return json({
+          ok: false,
+          code: 'NO_WORKSPACE',
+          message: '还没设置工作文件夹。导出是落到本机文件里的，请先在「设置」里选一个文件夹。',
+        }, 400)
+      }
+      try {
+        const out = await writeExportFile(domain, filename, text)
+        return json({ ok: true, data: out })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return json({ ok: false, code: 'WRITE_FAILED', message: `写文件失败：${msg}` }, 500)
+      }
+    },
+  }
+
   /** POST /api/media/workspace/set — 设置/清除工作文件夹（root 空串=清除）。目录不可用时 400。 */
   const workspaceSet: ConnectionFetchRoute = {
     path: `${ROUTE_PREFIX}/workspace/set`,
@@ -4262,5 +4300,6 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     imageGenGet, imageGenSave, imageGenChannelSave, imageGenChannelDelete, videoGenGet, videoGenerate,
     dispatch, nlParse, feed,
     workspaceGet, workspaceSet, workspaceSync,
+    exportFile,
   ]
 }
