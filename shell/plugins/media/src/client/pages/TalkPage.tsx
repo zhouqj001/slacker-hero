@@ -874,8 +874,9 @@ function clashText(clash: MovePlanRef | null): string | null {
             )}
             {card.state === 'wait' && (
               <div className={s.talkCardFoot}>
+                {/* 非冲突时这里留空：上面的气泡已经说过「只改时间」，别在按钮边再复述一遍 */}
                 <span className={s.talkCardNote}>
-                  {card.clash === null ? '只改时间，文章和选题都不动' : '确认后两条会排在同一分钟'}
+                  {card.clash === null ? '' : '确认后两条会排在同一分钟'}
                 </span>
                 <button className={s.btnPrimary} type="button" disabled={act.movingId !== null} onClick={act.onRunMove}>
                   {act.movingId === m.id ? '挪动中…' : card.clash === null ? '确认挪期' : '仍然挪过去'}
