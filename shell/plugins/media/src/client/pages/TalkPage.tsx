@@ -104,11 +104,16 @@ export function TalkPage(props: {
   /** 每个会话的 dsh 句柄：切走再切回来仍续用同一会话。 */
   const sessions = useRef<Record<string, { sessionId: string | null; baseline: number }>>({})
 
-  // 默认落在第一个正常账号上（没有账号就落在全局）
+  /** 用户自己点过会话就不再自作主张切走。 */
+  const picked = useRef(false)
+
+  // 默认落在第一个正常账号上。账号是异步来的：第一轮可能还是空数组，
+  // 所以空数组时先停在「全局」，等账号到了再切——除非用户已经自己点过。
   useEffect(() => {
-    if (cur !== '') return
+    if (picked.current || accounts.length === 0) return
+    if (cur !== '' && cur !== GLOBAL_ID) return
     const first = accounts.find(a => a.status === 'active') ?? accounts[0]
-    setCur(first?.id ?? GLOBAL_ID)
+    if (first !== undefined) setCur(first.id)
   }, [accounts, cur])
 
   const account = useMemo(() => accounts.find(a => a.id === cur), [accounts, cur])
@@ -435,7 +440,7 @@ export function TalkPage(props: {
       <button
         className={cur === GLOBAL_ID ? `${s.talkThread} ${s.talkThreadOn}` : s.talkThread}
         type="button"
-        onClick={() => setCur(GLOBAL_ID)}
+        onClick={() => { picked.current = true; setCur(GLOBAL_ID) }}
       >
         <span className={s.talkAv} style={{ background: '#5a6274' }}>全</span>
         <span className={s.talkThreadBody}>
@@ -450,7 +455,7 @@ export function TalkPage(props: {
             key={a.id}
             className={on ? `${s.talkThread} ${s.talkThreadOn}` : s.talkThread}
             type="button"
-            onClick={() => setCur(a.id)}
+            onClick={() => { picked.current = true; setCur(a.id) }}
           >
             <span className={`${s.talkAv} ${a.status === 'active' ? '' : s.talkAvWarn}`}>
               {(PLATFORM_LABEL[a.platform] ?? a.platform).slice(0, 1)}
