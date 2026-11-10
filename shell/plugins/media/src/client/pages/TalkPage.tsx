@@ -10,21 +10,34 @@
  * 3. **全过程留痕。** 消息落 `/chat/thread`（后端 global KV），换页 / 刷新 / 换端都能读回来；
  *    卡片存的是**当时的快照**，之后计划再变也不回写历史。
  *
- * 意图分流刻意**不用大模型**：只有「排期」这一件需要理解人话的事走 `/plan/chat`，
- * 查数 / 发布 / 问原因都是确定性路由 + 真实数据。这样每条结论都能指出数据来源，
- * 也不会出现「模型编了一个数字」的情况。
+ * 意图分流刻意**不用大模型**：只有「排期」这一件需要重算整期的事走 `/plan/chat`，
+ * 查数 / 发布 / 问原因 / **单条改期**都是确定性路由 + 真实数据。这样每条结论都能指出
+ * 数据来源，也不会出现「模型编了一个数字」或「模型理解错你要挪哪一条」的情况。
+ * 单条改期的解析在 `../../plan-move.ts`（纯函数，带单测）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   apiGet, apiPost, apiPostRaw, fmtSlot, PLATFORM_LABEL, s, type Account, type Plan,
 } from '../common.ts'
 import type { PlanChatProposal } from '../PlanChat.tsx'
+import { findClash, moveSentence, parseMove, type MoveParse, type MovePlanRef } from '../../plan-move.ts'
 
 /** 卡片形态。`proposal` 与 `/plan/chat` 的返回同构，`applied` 是确认后的状态快照。 */
 type TalkCard =
   | { type: 'proposal'; proposal: PlanChatProposal; applied: boolean; appliedNote?: string }
   | { type: 'data'; title: string; bars: { label: string; value: number }[]; nums: { k: string; v: string }[]; foot: string }
   | { type: 'run'; title: string; planId: string; when: string; state: 'wait' | 'ok' | 'bad'; note: string }
+  /** 单条改期：`from → to`，只改时间不动内容。`clash` 非空 = 目标时段已经有别的计划。 */
+  | {
+    type: 'move'; accountId: string; planId: string; from: number; to: number
+    title: string | null; empty: boolean; clash: string | null
+    state: 'wait' | 'ok' | 'bad'; note: string
+  }
+  /** 认出了目标时段但认不出哪一条：把候选摆出来让用户点，不猜。 */
+  | {
+    type: 'pick'; label: string
+    picks: { id: string; title: string | null; empty: boolean; from: number; to: number; clash: boolean }[]
+  }
   | { type: 'receipt'; text: string }
   | { type: 'note'; text: string }
 
@@ -100,6 +113,7 @@ export function TalkPage(props: {
   const [plans, setPlans] = useState<Plan[]>([])
   const [applyingId, setApplyingId] = useState<string | null>(null)
   const [runningId, setRunningId] = useState<string | null>(null)
+  const [movingId, setMovingId] = useState<string | null>(null)
   const scroller = useRef<HTMLDivElement | null>(null)
   /** 每个会话的 dsh 句柄：切走再切回来仍续用同一会话。 */
   const sessions = useRef<Record<string, { sessionId: string | null; baseline: number }>>({})
@@ -203,6 +217,34 @@ export function TalkPage(props: {
   /** 空档 = 占了时段但还没选文章（articleId 为 null）。这类一篇都发不出去，必须单独数。 */
   const emptyCount = myPlans.filter(p => p.articleId === null && (p.state === 'planned' || p.state === 'pending-review' || p.state === 'approved')).length
 
+  /**
+   * 改期候选：已发出 / 发送中 / 已跳过的不能挪——挪它没意义，还会把状态带歪。
+   * 冲突判定另用全量（`allRefs`）：挪到一个已经发过的时段，同样是同一分钟两篇。
+   */
+  const movableRefs = useMemo<MovePlanRef[]>(
+    () => myPlans
+      .filter(p => p.state !== 'published' && p.state !== 'publishing' && p.state !== 'skipped')
+      .map(p => ({ id: p.id, scheduledAt: p.scheduledAt, title: p.topic ?? null, empty: p.articleId === null })),
+    [myPlans],
+  )
+  const allRefs = useMemo<MovePlanRef[]>(
+    () => myPlans.map(p => ({ id: p.id, scheduledAt: p.scheduledAt, title: p.topic ?? null, empty: p.articleId === null })),
+    [myPlans],
+  )
+
+  /**
+   * 当前真正能挪的档期：只算**今天及以后**。
+   *
+   * 过期空档（10/31 那种两周前还没选文章的位置）不是「可挪」，是该清理的垃圾：
+   * 把它们列进候选，用户点一下就等于把两周前的东西复活到今天，语义完全错。
+   * 不放进 useMemo：页面常驻过夜时，这个边界要跟着日期走。
+   */
+  const movableNow = (): MovePlanRef[] => {
+    const d = new Date()
+    d.setHours(0, 0, 0, 0)
+    return movableRefs.filter(r => r.scheduledAt >= d.getTime())
+  }
+
   // ---------------------------------------------------------------- 发送
 
   const send = async (raw: string): Promise<void> => {
@@ -215,16 +257,25 @@ export function TalkPage(props: {
       const intent = classify(text)
       if (isGlobal) {
         await replyGlobal(intent, text)
-      } else if (intent === 'plan') {
-        await replyPlan(text)
+      } else if (intent === 'why') {
+        await replyWhy()
       } else if (intent === 'data') {
         await replyData()
       } else if (intent === 'publish') {
         await replyPublish()
-      } else if (intent === 'why') {
-        await replyWhy()
       } else {
-        push([{ role: 'assistant', text: '这件事我还接不住。现在能做的是：排/改发布节奏、看这周的数字、把某条发出去、查为什么没发出去。换个说法说其中一件，我立刻办。' }])
+        // 「挪一条」优先于整期重排：改期是确定的（一条计划、一个新时间），
+        // 不该为了它把整期交给模型重算一遍。整期的话术由 parseMove 内部挡掉。
+        const movable = movableNow()
+        const mv = account === undefined ? { kind: 'none' as const } : parseMove(text, { now: Date.now(), plans: movable })
+        if (mv.kind !== 'none') await replyMove(mv)
+        else if (intent === 'plan') await replyPlan(text)
+        else if (movable.length === 0 && /挪|移|改到|改成|调到|提前|推迟|延后/.test(text)) {
+          // 说了要挪但一条都没有：别回「接不住」，直接说清是没档期可挪。
+          push([{ role: 'assistant', text: '这个账号现在没有可挪的档期（本期还没排，或者都已经发出去了）。先在「发布节奏」里排几条，或者直接说「这周排 5 篇，晚上 8 点」。' }])
+        } else {
+          push([{ role: 'assistant', text: '这件事我还接不住。现在能做的是：排/改发布节奏、把某一条挪个时间、看这周的数字、把某条发出去、查为什么没发出去。换个说法说其中一件，我立刻办。' }])
+        }
       }
     } catch (e) {
       push([{ role: 'assistant', text: `没办成：${e instanceof Error ? e.message : String(e)}` }])
@@ -350,6 +401,101 @@ export function TalkPage(props: {
       text: `查了一遍，按影响排：\n${lines.map((l, i) => `${i + 1}. ${l}`).join('\n')}`,
       card: { type: 'note', text: mode.text },
     }])
+  }
+
+  /**
+   * 单条改期：先摆出「from → to」，点确认才写库。
+   *
+   * 三种「办不了」都要说清而不是含糊兜底：
+   * 认不出哪一条 → 把候选摆出来点；没说时间 → 回去问；目标已过去 → 让用户改口。
+   * 撞时段 → 卡片上写明撞的是哪一条，按钮照旧可点（这是用户的判断，不是我们替他决定）。
+   */
+  const replyMove = (mv: MoveParse): void => {
+    if (account === undefined) return
+    if (mv.kind === 'pick-time') {
+      push([{ role: 'assistant', text: `「${mv.title ?? '这一条'}」现在排在 ${fmtSlot(mv.from)}。要挪到哪天几点？给个时间我立刻办。` }])
+      return
+    }
+    if (mv.kind === 'pick') {
+      push([{
+        role: 'assistant',
+        text: `挪到「${mv.label}」的话，能对上的有 ${mv.picks.length} 条，你说的是哪一条？`,
+        card: {
+          type: 'pick',
+          label: mv.label,
+          picks: mv.picks.map(p => ({
+            id: p.plan.id, title: p.plan.title, empty: p.plan.empty,
+            from: p.plan.scheduledAt, to: p.to,
+            // 候选阶段就说清「这条挪过去会撞」，别等点了确认才发现。
+            clash: findClash(p.to, p.plan.id, allRefs) !== null,
+          })),
+        },
+      }])
+      return
+    }
+    if (mv.kind !== 'move') return
+    if (mv.unchanged) {
+      push([{ role: 'assistant', text: `它本来就在 ${fmtSlot(mv.to)}，不用挪。` }])
+      return
+    }
+    if (mv.to <= Date.now()) {
+      push([{ role: 'assistant', text: `${fmtSlot(mv.to)} 已经过去了，说个晚一点的时间。` }])
+      return
+    }
+    push([{
+      role: 'assistant',
+      text: moveCardText(mv.to, findClash(mv.to, mv.planId, allRefs)),
+      card: {
+        type: 'move', accountId: cur, planId: mv.planId, from: mv.from, to: mv.to,
+        title: mv.title, empty: mv.empty,
+        clash: clashText(findClash(mv.to, mv.planId, allRefs)),
+        state: 'wait', note: moveSentence(mv.from, mv.to),
+      },
+    }])
+  }
+
+  /** 候选卡里点了一条：把它变成同一张改期确认卡，不在候选上直接写库。 */
+  const pickOne = (msg: TalkMsg, planId: string, to: number): void => {
+    const card = msg.card
+    if (card?.type !== 'pick') return
+    const hit = card.picks.find(p => p.id === planId)
+    if (hit === undefined) return
+    const clash = findClash(to, planId, allRefs)
+    push([{
+      role: 'assistant',
+      text: moveCardText(to, clash),
+      card: {
+        type: 'move', accountId: cur, planId, from: hit.from, to,
+        title: hit.title, empty: hit.empty,
+        clash: clashText(clash),
+        state: 'wait', note: moveSentence(hit.from, to),
+      },
+    }])
+  }
+
+  const runMove = async (msg: TalkMsg): Promise<void> => {
+    const card = msg.card
+    if (card?.type !== 'move' || card.state !== 'wait' || movingId !== null) return
+    setMovingId(msg.id)
+    const setState = (state: 'ok' | 'bad', note: string): void => {
+      markDirty()
+      setMessages(prev => {
+        const next = prev.map(m => m.id === msg.id && m.card?.type === 'move'
+          ? { ...m, card: { ...m.card, state, note } }
+          : m)
+        next.push({ id: uid(), at: nowMs(), role: 'system', text: '', card: { type: 'receipt', text: note } })
+        return next
+      })
+    }
+    try {
+      await apiPost('/api/media/plan/save', { id: card.planId, accountId: card.accountId, scheduledAt: card.to })
+      setState('ok', `已挪到 ${fmtSlot(card.to)}`)
+      await loadPlans()
+    } catch (e) {
+      setState('bad', `没挪成：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setMovingId(null)
+    }
   }
 
   /** 全局会话：只给跨账号视角，不代替某个账号做具体动作。 */
@@ -562,7 +708,13 @@ export function TalkPage(props: {
               </div>
             </div>
           )}
-          {messages.map(m => renderMsg(m, { applyingId, runningId, onApply: () => { void applyProposal(m) }, onRun: () => { void runPlan(m) } }))}
+          {messages.map(m => renderMsg(m, {
+            applyingId, runningId, movingId,
+            onApply: () => { void applyProposal(m) },
+            onRun: () => { void runPlan(m) },
+            onRunMove: () => { void runMove(m) },
+            onPick: (planId, to) => pickOne(m, planId, to),
+          }))}
           {busy && <div className={s.talkThinking}>在想…</div>}
         </div>
 
@@ -590,12 +742,25 @@ export function TalkPage(props: {
   )
 }
 
-/** 一条消息（含卡片）的渲染。卡片按钮的回调都从外部注入，组件本身不持状态。 */
-function renderMsg(m: TalkMsg, act: {
+/** 改期卡上方的说明：撞了就直说会撞，细节留给卡片上的黄框，别在气泡里复述一遍。 */
+function moveCardText(to: number, clash: MovePlanRef | null): string {
+  if (clash === null) return '只改时间，文章和选题都不动。确认一下：'
+  return `挪到 ${fmtSlot(to)} 会撞上另一条，先看一眼再决定：`
+}
+
+/** 卡片上那行红字：撞上的是哪一条。 */
+function clashText(clash: MovePlanRef | null): string | null {
+  return clash === null ? null : `已占用：${fmtSlot(clash.scheduledAt)} · ${clash.title ?? '空档'}`
+}
+
+/** 一条消息（含卡片）的渲染。卡片按钮的回调都从外部注入，组件本身不持状态。 */function renderMsg(m: TalkMsg, act: {
   applyingId: string | null
   runningId: string | null
+  movingId: string | null
   onApply: () => void
   onRun: () => void
+  onRunMove: () => void
+  onPick: (planId: string, to: number) => void
 }): JSX.Element {
   const mine = m.role === 'user'
   const card = m.card
@@ -688,6 +853,60 @@ function renderMsg(m: TalkMsg, act: {
                   {act.runningId === m.id ? '执行中…' : '现在发'}
                 </button>
               )}
+            </div>
+          </div>
+        )}
+        {card?.type === 'move' && (
+          <div className={s.talkCard}>
+            <div className={s.talkCardHead}>
+              <span>{card.title ?? (card.empty ? '空档时段' : '未命名')}</span>
+              <span className={card.state === 'ok' ? s.talkTagOk : card.state === 'bad' ? s.talkTagBad : s.talkTagPending}>
+                {card.state === 'ok' ? '已挪' : card.state === 'bad' ? '没成功' : '待你确认'}
+              </span>
+            </div>
+            <div className={s.talkMoveBar}>
+              <span className={s.talkMoveAt}>{fmtSlot(card.from)}</span>
+              <span className={s.talkMoveArrow}>→</span>
+              <span className={s.talkMoveAtOn}>{fmtSlot(card.to)}</span>
+            </div>
+            {card.clash !== null && card.state === 'wait' && (
+              <div className={s.talkWarnBox}>{card.clash}</div>
+            )}
+            {card.state === 'wait' && (
+              <div className={s.talkCardFoot}>
+                <span className={s.talkCardNote}>
+                  {card.clash === null ? '只改时间，文章和选题都不动' : '确认后两条会排在同一分钟'}
+                </span>
+                <button className={s.btnPrimary} type="button" disabled={act.movingId !== null} onClick={act.onRunMove}>
+                  {act.movingId === m.id ? '挪动中…' : card.clash === null ? '确认挪期' : '仍然挪过去'}
+                </button>
+              </div>
+            )}
+            {card.state === 'bad' && (
+              <div className={s.talkCardFoot}><span className={s.talkCardNote}>{card.note}</span></div>
+            )}
+          </div>
+        )}
+        {card?.type === 'pick' && (
+          <div className={s.talkCard}>
+            <div className={s.talkCardHead}>
+              <span>是哪一条？</span>
+              <span className={s.talkTagIdle}>挪到 {card.label}</span>
+            </div>
+            <div className={s.talkCardList}>
+              {card.picks.map(p => (
+                <div key={p.id} className={s.talkPickRow}>
+                  <span className={s.talkCardWhen}>{fmtSlot(p.from)}</span>
+                  <span className={s.talkCardT}>{p.title ?? '空档（没选文章）'}</span>
+                  {p.clash && <span className={s.talkPickClash}>时段已占</span>}
+                  <button className={s.chipBtn} type="button" onClick={() => act.onPick(p.id, p.to)}>
+                    → {fmtSlot(p.to)}
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className={s.talkCardFoot}>
+              <span className={s.talkCardNote}>点一条就出改期确认卡，不会直接写库。</span>
             </div>
           </div>
         )}

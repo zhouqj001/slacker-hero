@@ -2397,6 +2397,33 @@
   font-size: 11px;
 }
 
+/* 改期卡：左边原来在哪、右边挪到哪，一眼能比出来 */
+.talkMoveBar {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.talkMoveAt { color: var(--ms-text3); text-decoration: line-through; }
+.talkMoveArrow { color: var(--ms-text4); font-size: 11px; }
+.talkMoveAtOn { color: var(--ms-accent); font-weight: 600; }
+.talkPickRow {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px;
+  padding: 6px 12px;
+  font-size: 11.5px;
+}
+/* 标题先让位：窄屏下宁可截标题，也要保证「→ 11/15 20:00」完整可读——
+   按钮上的时间就是用户点下去会发生什么，被裁一位就是错的。 */
+.talkPickRow .talkCardT { flex: 1 1 120px; min-width: 0; }
+.talkPickRow .chipBtn { flex: 0 0 auto; white-space: nowrap; }
+/* 候选行上的「时段已占」：点之前就知道会撞，别等确认卡再说 */
+.talkPickClash {
+  flex: 0 0 auto;
+  font-size: 9.5px; font-weight: 600;
+  padding: 1px 6px; border-radius: 20px;
+  background: var(--ms-warn-soft); color: var(--ms-warn);
+}
+
 /* 数据卡：只画真实条数，不画装饰 */
 .talkBars { display: flex; align-items: flex-end; gap: 8px; height: 86px; padding: 10px 12px 0; }
 .talkBarCol { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 2px; height: 100%; justify-content: flex-end; }
