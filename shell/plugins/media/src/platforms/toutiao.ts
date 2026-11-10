@@ -28,6 +28,14 @@ import { browserPool, restoreUserTab } from './browser.ts'
 import { mdToHtml } from './markdown.ts'
 import { probeLogin, waitForLogin, type LoginHooks } from './login.ts'
 import { coverReadyFor } from '../cover-mode.ts'
+import {
+  pickButton,
+  normLabel,
+  neverClickRelease,
+  RELEASE_LABELS,
+  RELEASE_CONFIRM_LABELS,
+  type ButtonCand,
+} from './ui-pick.ts'
 import { PublishError, type AdapterOptions, type PublishAdapter, type PublishJob, type PublishOutcome, type AccountProfile, type AccountWork } from './types.ts'
 import { scrapeCount, parseCount } from './scrape.ts'
 import { numNear, pageText, parseNum, parseRegions, ratio, scrapeWorkCards } from './tt-parse.ts'
@@ -318,37 +326,17 @@ async function selectCoverImg(page: Page, src: string): Promise<boolean> {
 }
 
 /**
- * 点弹层的主按钮：按 `确定 / 完成 / 下一步 / 保存` 逐个子串找可见且未 disabled 的候选，
- * 但点之前要求 innerText **严格等于**该文案（带图标的按钮也算，只是不接受「确定并发布」这类）。
+ * 点弹层的主按钮：`确定 / 完成 / 下一步 / 保存` 里认一个精确匹配的。
  * 文案含「发布」的一律跳过 —— 那是发布按钮，误点就真发出去了。
  */
 async function clickCoverConfirm(page: Page): Promise<boolean> {
-  for (const want of COVER_CONFIRM_TEXTS) {
-    const cand = page.locator('button, [role="button"]').filter({ hasText: want })
-    const n = await cand.count().catch(() => 0)
-    for (let i = n - 1; i >= 0; i--) {
-      const el = cand.nth(i)
-      const info = await el.evaluate((node) => {
-        const h = node as HTMLElement
-        const r = h.getBoundingClientRect()
-        return {
-          text: (h.innerText || '').trim(),
-          visible: r.width > 0 && r.height > 0,
-          disabled: (h as HTMLButtonElement).disabled === true
-            || h.getAttribute('aria-disabled') === 'true'
-            || /\bdisabled\b/.test(h.className),
-        }
-      }).catch(() => null)
-      if (info === null || !info.visible || info.disabled) continue
-      if (info.text.includes('发布') || info.text !== want) continue
-      const ok = await el.click({ timeout: 3000 }).then(() => true).catch(() => false)
-      if (ok) {
-        console.info(`[media/toutiao] 已点封面弹层的「${want}」`)
-        return true
-      }
-    }
-  }
-  return false
+  const hit = await clickByLabel(page, {
+    want: COVER_CONFIRM_TEXTS,
+    reject: label => label.includes('发布'),
+    timeoutMs: 6_000,
+    missTag: 'cover-confirm-miss',
+  })
+  return hit.ok
 }
 
 /**
@@ -410,9 +398,102 @@ const IMG_TOKEN_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g
 /**
  * 点完「预览并发布」后，头条常常再弹一层「发布设置 / 确认发布」抽屉，
  * 不点这一下文章**不会真的发出去**（编辑器里只是草稿已保存）。
- * 只在候选文案里挑，且显式排除「预览 / 取消 / 关闭」——这些点下去是反作用。
+ * 只认 `RELEASE_CONFIRM_LABELS` 里的确切文案，并排除「预览 / 取消 / 关闭」。
  */
-const RELEASE_CONFIRM_TEXTS = ['确认发布', '确定发布', '立即发布', '确认并发布']
+
+/** 扫描时打在候选元素上的临时属性，点完即摘，不在平台页面上留垃圾。 */
+const PICK_ATTR = 'data-media-pick'
+
+/**
+ * 一次 evaluate 把页面上所有「有字的」按钮候选带回来。
+ *
+ * 只读 `textContent`、不碰 `innerText`：头条编辑器是 React 应用，自动保存状态
+ * 一翻就会整段重渲染，此时用 Playwright locator 逐个取 `innerText` 会拿到 stale
+ * 句柄并抛错（被 catch 成空串），于是「诊断里看得到、点击说没有」。
+ * 用一次快照 + 唯一标记，取和点之间的窗口缩到最小。
+ */
+async function scanButtons(page: Page): Promise<ButtonCand[]> {
+  return page.evaluate((attr: string) => {
+    document.querySelectorAll(`[${attr}]`).forEach(el => el.removeAttribute(attr))
+    const hosts = Array.from(document.querySelectorAll('button, [role="button"], a')) as HTMLElement[]
+    const out: Array<{ key: string; label: string; top: number; height: number; disabled: boolean }> = []
+    let seq = 0
+    for (const el of hosts) {
+      const label = el.textContent ?? ''
+      if (label.trim() === '') continue
+      const r = el.getBoundingClientRect()
+      const key = String(seq++)
+      el.setAttribute(attr, key)
+      out.push({
+        key,
+        label,
+        top: Math.round(r.top),
+        height: Math.round(r.height),
+        disabled: (el as HTMLButtonElement).disabled === true || el.getAttribute('aria-disabled') === 'true',
+      })
+    }
+    return out
+  }, PICK_ATTR).catch((): ButtonCand[] => [])
+}
+
+/** 点掉扫描时标记的那个节点：先滚到中间，再用原生 click（绕开浮层遮挡的命中测试）。 */
+async function clickScanned(page: Page, key: string): Promise<boolean> {
+  return page.evaluate((arg: { attr: string; key: string }) => {
+    const el = document.querySelector(`[${arg.attr}="${arg.key}"]`) as HTMLElement | null
+    if (el === null) return false
+    el.scrollIntoView({ block: 'center' })
+    el.click()
+    return true
+  }, { attr: PICK_ATTR, key }).catch(() => false)
+}
+
+interface ClickByLabelOptions {
+  /** 允许点的文案（归一化后精确比较）。 */
+  want: string[]
+  /** 命中后仍要排除的文案。 */
+  reject?: (label: string) => boolean
+  zone?: 'any' | 'bottom'
+  /** 目标按钮是等出来的（自动保存没完成时它是灰的），给足时间。 */
+  timeoutMs?: number
+  allowContains?: boolean
+  /** 失败时的落盘标签（`cover-diag/<时间>-<tag>.html`），不传就不落盘。 */
+  missTag?: string
+}
+
+/**
+ * 按文案点按钮，等不到就如实报「页面上到底有什么」。
+ *
+ * 失败信息里带候选清单，是因为旧实现只会说「可能改版了」——这句话没法行动。
+ * 现在从消息里就能直接看出是文案变了、还是按钮还灰着、还是整块工具栏没渲染出来。
+ */
+async function clickByLabel(page: Page, o: ClickByLabelOptions): Promise<{ ok: boolean; label?: string; reason?: string }> {
+  const deadline = Date.now() + (o.timeoutMs ?? 10_000)
+  const viewportHeight = page.viewportSize()?.height ?? 900
+  let last: ButtonCand[] = []
+  while (Date.now() < deadline) {
+    const cands = await scanButtons(page)
+    last = cands
+    const hit = pickButton(cands, {
+      want: o.want,
+      reject: o.reject,
+      zone: o.zone ?? 'any',
+      viewportHeight,
+      allowContains: o.allowContains === true,
+    })
+    if (hit !== null && await clickScanned(page, hit.key)) {
+      const label = normLabel(hit.label)
+      console.info(`[media/toutiao] 已点击「${label}」`)
+      return { ok: true, label }
+    }
+    await page.waitForTimeout(700)
+  }
+  const seen = last.map(c => normLabel(c.label)).filter(t => t !== '')
+  if (o.missTag !== undefined) await dumpCoverDiag(page, o.missTag)
+  const listNote = seen.length > 0
+    ? `页面上可点的有：${seen.slice(0, 16).join('、')}${seen.length > 16 ? ' 等' : ''}`
+    : '页面上一个带文字的按钮都没扫到（可能是整块工具栏没渲染出来，或还没过登录墙）'
+  return { ok: false, reason: `没找到「${o.want.join(' / ')}」——${listNote}` }
+}
 
 /**
  * 点编辑器里的「预览并发布」，必要时补点二次确认。
@@ -431,26 +512,24 @@ const RELEASE_CONFIRM_TEXTS = ['确认发布', '确定发布', '立即发布', '
  */
 async function clickPreviewPublish(page: Page): Promise<{ ok: boolean; reason: string }> {
   if (await detectRisk(page)) return { ok: false, reason: '点击前检测到安全验证' }
-  const cands = page.locator('button:has-text("预览并发布"), [role="button"]:has-text("预览并发布"), a:has-text("预览并发布")')
-  const count = await cands.count().catch(() => 0)
-  let target: Locator | null = null
-  for (let i = 0; i < count; i++) {
-    const el = cands.nth(i)
-    if (!(await el.isVisible().catch(() => false))) continue
-    const text = (await el.innerText().catch(() => '')).replace(/\s+/g, '')
-    if (text === '预览并发布') { target = el; break }
+  // 先只在底部工具栏找（实测就在那），找不到再放宽到整页 —— 顺序反过来会先点到页面
+  // 上半部分的同名节点，那边多半是模板或浮层里的假按钮。
+  let rel = await clickByLabel(page, {
+    want: RELEASE_LABELS,
+    reject: neverClickRelease,
+    zone: 'bottom',
+    timeoutMs: 18_000,
+  })
+  if (!rel.ok) {
+    rel = await clickByLabel(page, {
+      want: RELEASE_LABELS,
+      reject: neverClickRelease,
+      zone: 'any',
+      timeoutMs: 8_000,
+      missTag: 'release-miss',
+    })
   }
-  if (!target) {
-    await dumpCoverDiag(page, 'release')
-    return { ok: false, reason: '没找到文字严格等于「预览并发布」的按钮（可能改版），请在浏览器里手动点' }
-  }
-  console.info('[media/toutiao] 自动发布：点击「预览并发布」')
-  try {
-    await target.click({ timeout: 10_000 })
-  } catch (err) {
-    await dumpCoverDiag(page, 'release')
-    return { ok: false, reason: `点击「预览并发布」失败：${err instanceof Error ? err.message : String(err)}` }
-  }
+  if (!rel.ok) return { ok: false, reason: rel.reason ?? '未找到「预览并发布」' }
   // 第二层：头条常弹「发布设置」抽屉，不点确认就只是存了草稿
   const confirmed = await clickReleaseConfirmIfAny(page)
   if (confirmed) console.info(`[media/toutiao] 自动发布：补点了二次确认「${confirmed}」`)
@@ -463,34 +542,16 @@ async function clickPreviewPublish(page: Page): Promise<{ ok: boolean; reason: s
 /**
  * 点完「预览并发布」后若弹出确认层就补点一下，返回点到的文案（没弹层返回 null）。
  *
- * 只认 `RELEASE_CONFIRM_TEXTS` 里的精确文案，且排除预览/取消/关闭；
+ * 只认 `RELEASE_CONFIRM_LABELS` 里的精确文案，且排除预览/取消/关闭；
  * 「发布设置」抽屉里那些「定时发布」「预览」之类一律不碰。
  */
 async function clickReleaseConfirmIfAny(page: Page): Promise<string | null> {
-  const deadline = Date.now() + 12_000
-  while (Date.now() < deadline) {
-    const handle = await page.evaluateHandle((texts: string[]) => {
-      const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, '')
-      for (const el of Array.from(document.querySelectorAll('button, [role="button"], a'))) {
-        const t = norm((el as HTMLElement).innerText)
-        if (!texts.includes(t)) continue
-        if (/预览|取消|关闭|返回/.test(t)) continue
-        const r = (el as HTMLElement).getBoundingClientRect()
-        if (r.width <= 0 || r.height <= 0) continue
-        if ((el as HTMLButtonElement).disabled === true) continue
-        return el
-      }
-      return null
-    }, RELEASE_CONFIRM_TEXTS).catch(() => null)
-    const el = handle ? handle.asElement() : null
-    if (el) {
-      const label = await el.evaluate((n: HTMLElement) => (n.innerText || '').replace(/\s+/g, '')).catch(() => '')
-      await el.click({ timeout: 8_000 }).catch(() => {})
-      return label || '确认'
-    }
-    await page.waitForTimeout(1000)
-  }
-  return null
+  const hit = await clickByLabel(page, {
+    want: RELEASE_CONFIRM_LABELS,
+    reject: neverClickRelease,
+    timeoutMs: 12_000,
+  })
+  return hit.ok ? (hit.label ?? '确认') : null
 }
 
 /**
