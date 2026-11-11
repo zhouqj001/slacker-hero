@@ -37,6 +37,7 @@ import {
   type PlanProposal,
 } from './llm.ts'
 import { buildTalkAskPrompts, type TalkAskSnapshot } from './talk-ask.ts'
+import { createTurnPicker, assistantText } from './ask-turn.ts'
 import { refreshHotspots, scoreHotspot, scoreHotspotsBatch, type Persona } from './topics.ts'
 import { buildStatsSentence, computeStats } from './review.ts'
 import { accountBrief, personaAlignment } from './alignment.ts'
@@ -93,16 +94,6 @@ interface MediaSessionController {
   }>
 }
 
-/** 从 assistant/message 事件 data 提取正文（content 里 type=text 的块拼接）。 */
-function assistantTextFromEvent(data: unknown): string {
-  const content = (data as { message?: { content?: ReadonlyArray<{ type?: string; text?: string }> } }).message?.content
-  if (!Array.isArray(content)) return ''
-  return content
-    .filter(b => b?.type === 'text' && typeof b.text === 'string')
-    .map(b => b.text as string)
-    .join('')
-}
-
 /** turn/end reason → 错误信息；completed/max-tokens 视为正常完成。 */
 function turnEndFailure(reason: unknown): LlmErrorInfo | undefined {
   const r = reason as { kind?: string; error?: { code?: string; message?: string } } | undefined
@@ -122,13 +113,20 @@ function turnEndFailure(reason: unknown): LlmErrorInfo | undefined {
  * 通过 dsh 会话跑一次问答（复用 dsh 默认模型与凭据），返回聚合后的助手文本。
  * 与文章生成走同一条路线：媒体工作台不直连 provider（避免 search 代理 / 缺 Key 的 502）。
  *
- * 支持**会话复用**：调用方把上一轮返回的 sessionId + baseline 传回来，则续用同一会话
+ * 支持**会话复用**：调用方把上一轮返回的 sessionId 传回来，则续用同一会话
  * （多轮对话在 dsh 里是同一个会话，而不是每问一句就新建一个）。
- * `baseline` = 该会话在本轮之前已完成的回合数；`follow` 的首帧会**重放历史**，
- * 用 baseline 把历史 turn/end 全部划掉，避免误判「本轮已结束」而取到上一轮的旧文本；
- * 只有快照里第 baseline 个之后的 assistant/message 与 turn/end 才算本轮的。
  *
- * 失败返回 failure（fail-closed），不静默兜底。返回的 baseline 可直接用于下一轮调用。
+ * **归属判定按身份，不按回合计数**。dsh 的会话是共享对象：dsh 自带界面、别的插件、
+ * exec 都能往同一个 session 派 prompt，别人说一句，这个会话就多一个回合。早先的做法
+ * 是「我派过 N 次，所以第 N 个 turn/end 之后的回答是我的」——一旦会话里混进一个不是
+ * 我们派的回合，计数就永久差一格，此后每轮都把**上一轮**的回答当成本轮结果，并且在
+ * 0.3 秒内就「结束」（因为那个旧 turn/end 立刻就到了）。
+ * 现在改为：prompt 的 requestId 会被 dsh 持久化到那条 user/message 的 `source.rpcId`
+ * 上，于是在事件流里精确认领自己那条消息，从那一刻起进入本轮，之后第一个 turn/end
+ * 就是终点。外部插多少句都影响不到。
+ *
+ * 失败返回 failure（fail-closed），不静默兜底。`baseline` 仍回写（旧记录里有这个字段），
+ * 但已不参与判定，仅供排障时看这个会话被派过几次。
  *
  * 传 `onDelta` 就要求 dsh **边想边说**：follow 带 `assistantStream: true`，模型吐一个字
  * 就回调一次（`text-delta` 增量），调用方可以直接转成 SSE 帧写给前端。不传则一路静默，
@@ -161,25 +159,25 @@ async function askSession(
         await ctrl.rename({ sessionId, title: opts.title })
       } catch { /* 命名失败不阻塞问答 */ }
     }
+    // 归属判定按身份，不按回合计数——理由与边界都在 src/ask-turn.ts 的文件头里。
+    // 一句话：会话是共享的，别人插一句就多一个回合，按「我派过几次」算会永久错位。
+    const requestId = `media-ask-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`
     await ctrl.prompt({
-      requestId: `media-ask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      requestId,
       sessionId,
       mode: 'queue',
       content: [{ type: 'text', text: opts.prompt }],
     }, opts.signal)
     accepted = true
-    let endsSeen = 0
-    const handle = (evType: string, evData: unknown, live: boolean): boolean => {
-      if (evType === 'assistant/message') {
-        const t = assistantTextFromEvent(evData)
-        // 历史回合里的旧回答不采纳（会污染本轮）；只有过了 baseline 或实时帧才算本轮回答
-        if (t.trim() !== '' && (live || endsSeen >= base)) text = t
+    const picker = createTurnPicker({ requestId, fresh: opts.sessionId === undefined })
+    const handle = (evType: string, evData: unknown, _live: boolean): boolean => {
+      const step = picker.accept(evType, evData)
+      if (step.kind === 'text') {
+        text = step.text
         return false
       }
-      if (evType === 'turn/end') {
-        endsSeen++
-        if (endsSeen <= base) return false // 快照重放的历史回合，跳过
-        const info = turnEndFailure((evData as { reason?: unknown }).reason)
+      if (step.kind === 'end') {
+        const info = turnEndFailure(step.reason)
         if (info) failure ??= info
         return true
       }
@@ -2151,7 +2149,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
               let progressChars = -1
               const handleEvent = (evType: string, evData: unknown): boolean => {
                 if (evType === 'assistant/message') {
-                  const t = assistantTextFromEvent(evData)
+                  const t = assistantText(evData)
                   if (t.trim()) {
                     text = t
                     // 进度帧：把当前字数推给前端（顺带持续保活链路），字数没变不发
@@ -2540,12 +2538,12 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
         ?? (typeof body?.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined)
       const baseline = stored?.baseline
         ?? (typeof body?.baseline === 'number' && Number.isInteger(body.baseline) && body.baseline >= 0 ? body.baseline : undefined)
-      const askOnce = (sessionId?: string) => askSession(ctrl, {
+      const askOnce = (sessionId?: string, alt?: { prompt?: string; baseline?: number }) => askSession(ctrl, {
         title: `媒体工作台 · 发布规划 · ${account.displayName.slice(0, 16)}`,
-        prompt: promptText,
+        prompt: alt?.prompt ?? promptText,
         signal: request.signal,
         sessionId,
-        baseline: sessionId !== undefined ? baseline : undefined,
+        baseline: sessionId !== undefined ? (alt?.baseline ?? baseline) : undefined,
       })
       let asked = await askOnce(reuseId)
       if (asked.failure !== undefined && reuseId !== undefined && !asked.accepted) {
@@ -2574,7 +2572,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
           },
         })
       }
-      const out = parsePlanChatJson(asked.text)
+      let out = parsePlanChatJson(asked.text)
       if (out === null) {
         return json({
           ok: true,
@@ -2589,15 +2587,55 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
       if (out.proposal === null) {
         return json({ ok: true, data: { reply: out.reply, proposal: null, pillarSuggestions: out.pillarSuggestions, ...turn } })
       }
-      const p = out.proposal
-      const checked = validateProposal(domain, accountId, p)
+      let p = out.proposal
+      let checked = validateProposal(domain, accountId, p)
+      if (!checked.ok) {
+        // 提案里编了一个不存在的 plan id，校验会拒——但「计划 plan_1794… 不在本期档期清单
+        // 里」是**内部**信息，说给用户听既看不懂也没法行动。在同一会话里把拒绝原因喂回去
+        // 重排一次（模型能看到自己刚写的那份，改起来比重新生成准），仍不合规就只说人话。
+        const why = checked.message
+        console.warn('[media] 整期提案不合规，带错误重排一次：', why)
+        const again = await askOnce(asked.sessionId ?? undefined, {
+          prompt: [
+            promptText,
+            '',
+            `【上一份提案被系统拒绝】${why}`,
+            '请重新输出一份完整 JSON：keep / remove 只能使用下方清单里真实出现过的 id，一个字符都不许编造；',
+            '拿不准某条该保留还是移除，就不要把它写进 keep/remove，也不要输出提案以外的内容。',
+          ].join('\n'),
+          baseline: asked.baseline,
+        })
+        if (again.failure === undefined && again.sessionId !== null) {
+          const retryOut = parsePlanChatJson(again.text)
+          if (retryOut !== null && retryOut.proposal !== null) {
+            const retryChecked = validateProposal(domain, accountId, retryOut.proposal)
+            if (retryChecked.ok) {
+              out = retryOut
+              p = retryOut.proposal
+              checked = retryChecked
+              asked = again
+              await domain.table('account').update(accountId, (cur) => ({
+                ...cur,
+                planChat: { sessionId: again.sessionId as string, baseline: again.baseline },
+              }))
+              turn.sessionId = again.sessionId
+              turn.baseline = again.baseline
+            } else {
+              console.warn('[media] 重排后仍不合规：', retryChecked.message)
+            }
+          }
+        }
+      }
       if (!checked.ok) {
         return json({
           ok: true,
           data: {
-            reply: out.reply,
+            reply: null,
             proposal: null,
-            fail: { code: 'PROPOSAL_INVALID', message: checked.message },
+            fail: {
+              code: 'PROPOSAL_INVALID',
+              message: '这次没排成：提案里有对不上的条目。换个说法再来一次，或者直接说清要保留哪几条、加哪几条。',
+            },
             ...turn,
           },
         })
