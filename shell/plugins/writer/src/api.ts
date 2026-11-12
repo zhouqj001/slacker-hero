@@ -22,6 +22,7 @@ import {
   buildCompressSummaryPrompts,
   buildFinalizePrompts,
   buildInspectPrompts,
+  buildMemoryRefreshPrompts,
   buildMoreBeatsPrompts,
   buildNewVolumePrompts,
   buildReviewPrompts,
@@ -32,6 +33,7 @@ import {
   parseCompressSummary,
   parseFinalizeExtract,
   parseInspectResult,
+  parseMemoryRefreshResult,
   parseReviewResult,
   parseRewriteText,
   parseWizardProposal,
@@ -53,6 +55,7 @@ import {
   limitInspectReport,
   mergeInspectIssues,
   outlineSignature,
+  pickStaleForeshadows,
   splitInspectSegments,
   type InspectChapterRec,
   type InspectReportRec,
@@ -2260,6 +2263,138 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
       return json({ ok: true, data: { applied: pending.kind, skipped } })
     }),
 
+    // ---------------- 记忆复核（二期 §11.4：stale 不能只标不管）----------------
+
+    /**
+     * POST /api/writer/memory/review —— 复核一条「待复核」记忆。
+     *
+     * 定稿回写发现出处章被重写/大改时会给条目标 `stale:true`，召回随之降级为
+     * 「仅名称 + 待复核」。此前只有标记没有出口：标记上去就再也摘不掉，等于永久降级。
+     *
+     * - `action:'keep'`：维持原记录，只清标记（作者判断旧记忆仍成立）
+     * - `action:'refresh'`：按出处章**当前正文**重提取这一条（一次 LLM），更新摘要/摘录后清标记
+     *
+     * fail-closed：refresh 拿不到可用正文、或模型没给出可解析结论时**不清标记、不改记忆**，
+     * 如实返回失败原因——宁可继续挂着，也不让作者以为已经核过了。
+     */
+    route('/api/writer/memory/review', ['POST'], async (request) => {
+      const body = await readJson<SessionBody & {
+        bookId?: string
+        kind?: 'setting' | 'foreshadow'
+        id?: string
+        action?: 'keep' | 'refresh'
+      }>(request) ?? {}
+      const book = getBook(domain, body.bookId)
+      const kind = body.kind
+      if (kind !== 'setting' && kind !== 'foreshadow') return fail('INVALID_REQUEST', 'kind 必须是 setting 或 foreshadow')
+      const id = body.id
+      if (!id) return fail('INVALID_REQUEST', 'id 必填')
+      const action = body.action
+      if (action !== 'keep' && action !== 'refresh') return fail('INVALID_REQUEST', 'action 必须是 keep 或 refresh')
+
+      // 先取公共字段；写回时按表各自重新取一次，避免联合类型把两张表糊在一起。
+      const ctx = kind === 'setting'
+        ? (() => {
+          const r = domain.table('setting').get(id)
+          return r
+            ? { bookId: r.bookId, name: r.name, summary: r.summary, quote: r.quote, sourceChapterNo: r.sourceChapterNo }
+            : null
+        })()
+        : (() => {
+          const r = domain.table('foreshadow').get(id)
+          return r
+            ? { bookId: r.bookId, name: r.desc.slice(0, 20), summary: r.desc, quote: r.quote, sourceChapterNo: r.sourceChapterNo }
+            : null
+        })()
+      if (!ctx) return fail('NOT_FOUND', '这条记录已不存在（可能已被删除）')
+      if (ctx.bookId !== book.id) return fail('INVALID_REQUEST', '这条记录不属于该书')
+      const label = kind === 'setting' ? '设定' : '伏笔'
+
+      if (action === 'keep') {
+        if (kind === 'setting') {
+          const r = domain.table('setting').get(id)
+          if (!r) return fail('NOT_FOUND', '这条记录已不存在')
+          const next = { ...r, updatedAt: Date.now() }
+          delete next.stale
+          await domain.table('setting').put(next.id, next)
+        } else {
+          const r = domain.table('foreshadow').get(id)
+          if (!r) return fail('NOT_FOUND', '这条记录已不存在')
+          const next = { ...r }
+          delete next.stale
+          await domain.table('foreshadow').put(next.id, next)
+        }
+        return json({ ok: true, data: { kind, id, action: 'keep', state: 'same', note: '已确认维持原记录，待复核标记已清除' } })
+      }
+
+      // refresh：必须有出处章与正文，否则只能选「维持原记录」——不猜、不凭空重写。
+      const no = ctx.sourceChapterNo
+      if (typeof no !== 'number') {
+        return fail('NO_SOURCE', `这条${label}没有记录出处章号，无法按正文重提取；请选择「维持原记录」`)
+      }
+      const ch = getChapter(domain, book.id, no)
+      if (!ch || ch.content.trim() === '') {
+        return fail('CHAPTER_EMPTY', `第 ${no} 章正文为空（可能已删稿），无法重提取；请选择「维持原记录」`)
+      }
+      // 复核只需要读到相关段落，不必整章：8000 字足够覆盖，也省 token。
+      const content = ch.content.length > 8000 ? ch.content.slice(0, 8000) : ch.content
+      const t0 = Date.now()
+      const result = await askSession(sessionCtrl(), {
+        title: `复核${label}：${ctx.name.slice(0, 12)}`,
+        prompt: buildMemoryRefreshPrompts({
+          kind,
+          name: ctx.name,
+          oldSummary: ctx.summary,
+          oldQuote: ctx.quote,
+          chapterNo: no,
+          chapterTitle: ch.title,
+          content,
+        }),
+        signal: request.signal,
+        sessionId: body.sessionId,
+        baseline: body.baseline,
+        task: 'utility',
+        selection: resolveModelRef('utility', domain, config),
+      })
+      const parsed = result.failure ? null : parseMemoryRefreshResult(result.text)
+      if (!parsed || !parsed.parsed) {
+        const info = result.failure ?? resolveLlmError('MALFORMED_RESPONSE')
+        void writeLog(domain, { bookId: book.id, no, stage: 'finalize', ok: false, ms: Date.now() - t0, err: info.code })
+        return json({ ok: true, data: { fail: info, sessionId: result.sessionId, baseline: result.baseline } })
+      }
+      const now = Date.now()
+      let note = parsed.note ?? ''
+      if (parsed.state === 'absent') {
+        note = (note ? `${note}；` : '') + `当前正文里没再出现这条${label}（标记已清除，条目保留，是否删除由你决定）`
+      }
+      if (kind === 'setting') {
+        const r = domain.table('setting').get(id)
+        if (!r) return fail('NOT_FOUND', '这条记录已不存在')
+        const next = { ...r, updatedAt: now }
+        delete next.stale
+        if (parsed.state === 'updated') {
+          if (parsed.summary) next.summary = parsed.summary
+          if (parsed.quote) next.quote = parsed.quote
+        }
+        await domain.table('setting').put(next.id, next)
+      } else {
+        const r = domain.table('foreshadow').get(id)
+        if (!r) return fail('NOT_FOUND', '这条记录已不存在')
+        const next = { ...r }
+        delete next.stale
+        if (parsed.state === 'updated') {
+          if (parsed.summary) next.desc = parsed.summary
+          if (parsed.quote) next.quote = parsed.quote
+        }
+        await domain.table('foreshadow').put(next.id, next)
+      }
+      void writeLog(domain, { bookId: book.id, no, stage: 'finalize', ok: true, ms: Date.now() - t0, model: result.model })
+      return json({
+        ok: true,
+        data: { kind, id, action: 'refresh', state: parsed.state, note, sessionId: result.sessionId, baseline: result.baseline },
+      })
+    }),
+
     // ---------------- 审稿合并（二期 §11.5）----------------
 
     // LLM 审稿：合并「AI 味 + 不确定密度 + 连续性」三类，单次同步 askSession。
@@ -2471,7 +2606,11 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
       const openFores = [...domain.table('foreshadow').entries()]
         .map(([, v]) => v as { bookId: string; desc: string; plantedAt: number; suggestPayoffAt?: number; paidAt?: number })
         .filter(f => f.bookId === book.id && !f.paidAt)
-      const staleFores = openFores.filter(f => f.suggestPayoffAt != null && f.suggestPayoffAt < to)
+      // 逾期未回收伏笔：全书口径，动辄几百条，只带「逾期最久的前 20 条 + 总数」。
+      // 逐章送审时仍用全量 openFores（模型需要完整账本），只有回给前端的那份收窄。
+      const staleFores = pickStaleForeshadows(
+        openFores.filter(f => f.suggestPayoffAt != null && f.suggestPayoffAt < to),
+      )
       const allSettings = settingsOf(domain, book.id)
       const stream = new ReadableStream({
         async start(controller) {
@@ -2533,7 +2672,8 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
             chapterHashes: results.filter(c => c.contentHash).map(c => ({ no: c.no, h: c.contentHash as string })),
             modelWarnings: [...new Set(results.flatMap(c => c.warns ?? []))],
             chapters: results,
-            staleForeshadows: staleFores.map(f => ({ desc: f.desc, plantedAt: f.plantedAt, suggestPayoffAt: f.suggestPayoffAt })),
+            staleForeshadows: staleFores.kept.map(f => ({ desc: f.desc, plantedAt: f.plantedAt, suggestPayoffAt: f.suggestPayoffAt })),
+            staleForeshadowTotal: staleFores.total,
           })
 
           /**
@@ -2585,7 +2725,7 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
               to,
               bookChapters: maxNo,
               skipped,
-              staleCount: staleFores.length,
+              staleCount: staleFores.total,
               segmentChars: INSPECT_SEGMENT_CHARS,
             })
 

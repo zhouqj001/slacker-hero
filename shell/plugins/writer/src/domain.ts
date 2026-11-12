@@ -13,6 +13,7 @@
  */
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain } from '@deepseek-ai/dsh-storage-domain'
+import { WRITER_COMPATIBLE_VERSIONS, WRITER_DOMAIN_VERSION, assertVersionMatrix } from './version.ts'
 
 /** 番茄账号：发布主体（浏览器 profile 按 id 隔离，登录态互不共享）。 */
 export const AccountSchema = z.object({
@@ -263,10 +264,16 @@ export const LogSchema = z.object({
 /** 全局 KV（杂项游标 + 二期作者档案 author_profile）。不可为 null（往返哨兵约束）。 */
 const GlobalSchema = z.record(z.string(), z.unknown())
 
-/** 小说工坊域声明（模块加载即校验名字与版本，失配在 open 前爆掉）。 */
+/** 小说工坊域声明（模块加载即校验名字与版本矩阵，失配在 open 前爆掉）。 */
+// 版本矩阵见 src/version.ts：per-record 读侧会把「版本不在 compatibleVersions 里」的
+// 记录当不存在静默丢弃，所以升级必须两步同时做（改版本号 + 登记），漏一步这里直接抛。
+assertVersionMatrix()
+
 export const writerDomain = defineDomain({
   name: 'writer',
-  version: 2,
+  version: WRITER_DOMAIN_VERSION,
+  // 由已发布版本列表自动推导，不手写：升级时不会再漏掉旧版本（否则旧记录被静默丢弃）。
+  compatibleVersions: WRITER_COMPATIBLE_VERSIONS,
   layout: 'per-record',
   tables: {
     account: domainTable(AccountSchema),

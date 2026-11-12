@@ -288,7 +288,10 @@ export interface InspectReportRec {
   /** 去重后的 host 侧提示（模型回退等）。 */
   modelWarnings?: string[]
   chapters: InspectChapterResult[]
+  /** 逾期未回收伏笔（只带逾期最久的前 20 条，见服务端 INSPECT_MAX_STALE_FORESHADOWS）。 */
   staleForeshadows: { desc: string; plantedAt: number; suggestPayoffAt?: number }[]
+  /** 逾期伏笔总数（含没列出来的）：用来告诉用户「一共多少条、这里只列了多少」。 */
+  staleForeshadowTotal?: number
   /** 读报告时计算的过期信息（历史报告才有；本次跑到的不带）。 */
   stale?: InspectStaleInfo
 }

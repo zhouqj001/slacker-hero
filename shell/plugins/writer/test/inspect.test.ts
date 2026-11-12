@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   INSPECT_MAX_CHAPTERS,
+  INSPECT_MAX_STALE_FORESHADOWS,
   INSPECT_SEGMENT_CHARS,
   INSPECT_SEGMENT_OVERLAP,
   compactInspectReport,
@@ -14,6 +15,7 @@ import {
   limitInspectReport,
   mergeInspectIssues,
   outlineSignature,
+  pickStaleForeshadows,
   splitInspectSegments,
   type InspectReportRec,
 } from '../src/inspect.ts'
@@ -225,4 +227,53 @@ test('体积兜底：极端上限下退化为纯统计，不抛错', () => {
   assert.deepEqual(out.chapters, [])
   assert.equal(out.issueCount, 300)
   assert.equal(out.inspected, 300)
+})
+
+test('逾期伏笔：按建议回收章升序，同章按埋设章，无建议章的排最后', () => {
+  const { kept, total } = pickStaleForeshadows([
+    { desc: 'C', plantedAt: 5, suggestPayoffAt: 40 },
+    { desc: 'A', plantedAt: 30, suggestPayoffAt: 12 },
+    { desc: 'D', plantedAt: 2 },
+    { desc: 'B', plantedAt: 8, suggestPayoffAt: 12 },
+    { desc: 'E', plantedAt: 20 },
+  ])
+  assert.equal(total, 5)
+  // 建议 12 的两条按埋设章：B(8) 在 A(30) 前；无建议的按埋设章垫后
+  assert.deepEqual(kept.map(f => f.desc), ['B', 'A', 'C', 'D', 'E'])
+})
+
+test('逾期伏笔：超上限只留前 N 条，total 仍是全量', () => {
+  const list = Array.from({ length: 47 }, (_, i) => ({
+    desc: 'f' + String(i).padStart(2, '0'),
+    plantedAt: i + 1,
+    suggestPayoffAt: 100 - i,
+  }))
+  const { kept, total } = pickStaleForeshadows(list)
+  assert.equal(total, 47)
+  assert.equal(kept.length, INSPECT_MAX_STALE_FORESHADOWS)
+  // 逾期最久的（suggestPayoffAt 最小）排最前
+  assert.equal(kept[0]?.desc, 'f46')
+})
+
+test('逾期伏笔：纯函数，不改入参顺序', () => {
+  const list = [
+    { desc: 'X', plantedAt: 1, suggestPayoffAt: 9 },
+    { desc: 'Y', plantedAt: 2, suggestPayoffAt: 3 },
+  ]
+  pickStaleForeshadows(list)
+  assert.deepEqual(list.map(f => f.desc), ['X', 'Y'])
+})
+
+test('落库瘦身：逾期伏笔总数保留，明细收窄到上限', () => {
+  const empty = limitInspectReport(reportOf([]), 400_000)
+  assert.equal(empty.staleForeshadows.length, 0, '空列表不该凭空长出伏笔')
+
+  const list = Array.from({ length: 256 }, (_, i) => ({
+    desc: 'f' + i,
+    plantedAt: i + 1,
+    suggestPayoffAt: 200 - i,
+  }))
+  const out = limitInspectReport({ ...reportOf([]), staleForeshadows: list }, 400_000)
+  assert.equal(out.staleForeshadowTotal, 256)
+  assert.equal(out.staleForeshadows.length, INSPECT_MAX_STALE_FORESHADOWS)
 })

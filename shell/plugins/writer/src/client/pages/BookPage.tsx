@@ -292,6 +292,11 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
   const [inspectFilter, setInspectFilter] = useState<InspectFilter>('all')
   const [inspectElapsed, setInspectElapsed] = useState(0)
 
+  /** 记忆复核：正在处理哪个条目（`kind:id:action`），用于禁用按钮与显示进度。 */
+  const [memoryBusy, setMemoryBusy] = useState<string | null>(null)
+  /** 设定/伏笔只看待复核条目（出处章被重写后需要人工过一遍）。 */
+  const [staleOnly, setStaleOnly] = useState(false)
+
   // ── 日志 ──
   const [logs, setLogs] = useState<WriterLog[]>([])
   const logsLoaded = useRef(false)
@@ -923,6 +928,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
           modelWarnings: frameObj<string[]>(frame, 'modelWarnings') ?? undefined,
           chapters: frameObj<InspectChapterResult[]>(frame, 'chapters') ?? results,
           staleForeshadows: frameObj<InspectReportRec['staleForeshadows']>(frame, 'staleForeshadows') ?? [],
+          staleForeshadowTotal: frameNum(frame, 'staleForeshadowTotal') ?? undefined,
         }
         setInspectHistory(report)
         setInspectRun(r => r ? {
@@ -993,6 +999,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
     modelWarnings: r.warns.length > 0 ? r.warns : undefined,
     chapters: [...r.report].sort((a, b) => a.no - b.no),
     staleForeshadows: inspectHistory?.staleForeshadows ?? [],
+    staleForeshadowTotal: inspectHistory?.staleForeshadowTotal,
   }), [bookId, inspectHistory])
 
   /** 停止体检：断开连接，已检部分立即转成可查看的报告（服务端同样已落库）。 */
@@ -1043,7 +1050,8 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       lines.push(`- 报告过大已精简：${INSPECT_TRIM_LABEL[rep.trimmed]}${rep.droppedChapters ? `，${rep.droppedChapters} 章明细未保留` : ''}`)
     }
     if (rep.staleForeshadows.length > 0) {
-      lines.push('', '## 伏笔逾期未回收')
+      const foresTotal = rep.staleForeshadowTotal ?? rep.staleForeshadows.length
+      lines.push('', `## 伏笔逾期未回收（共 ${foresTotal} 条${foresTotal > rep.staleForeshadows.length ? `，下列逾期最久的 ${rep.staleForeshadows.length} 条` : ''}）`)
       for (const f of rep.staleForeshadows) {
         lines.push(`- 第 ${f.plantedAt} 章埋下：${f.desc}${f.suggestPayoffAt != null ? `（建议第 ${f.suggestPayoffAt} 章前后回收）` : ''}`)
       }
@@ -1139,10 +1147,39 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
     }
   }, [bookId, content, selNo, showToast])
 
+  /* ── 记忆复核（stale 标记的出口）───────────────── */
+
+  /**
+   * 处理一条「待复核」记忆。
+   * - keep：维持原记录（只清标记，一次轻量请求）
+   * - refresh：按出处章当前正文重提取（一次模型调用，慢，按钮上要显示忙碌态）
+   */
+  const reviewMemory = useCallback(async (kind: 'setting' | 'foreshadow', id: string, action: 'keep' | 'refresh') => {
+    const key = `${kind}:${id}:${action}`
+    setMemoryBusy(key)
+    try {
+      const r = await apiPost<{
+        state?: 'same' | 'updated' | 'absent'
+        note?: string
+        fail?: { code?: string; zh?: string }
+      }>('/api/writer/memory/review', { bookId, kind, id, action })
+      if (r?.fail) {
+        showToast(`复核没成功：${r.fail.zh ?? r.fail.code ?? '模型没给出结论'}（标记保留，可稍后重试）`, true)
+        return
+      }
+      const stateWord = r?.state === 'updated' ? '已按当前正文更新' : r?.state === 'absent' ? '当前正文未再出现' : '与正文一致'
+      showToast(action === 'keep' ? '已维持原记录，待复核标记已清除' : `已复核：${stateWord}${r?.note ? `（${r.note}）` : ''}`)
+      reloadDetail()
+    } catch (err) {
+      showToast(errMsg(err), true)
+    } finally {
+      setMemoryBusy(null)
+    }
+  }, [bookId, reloadDetail, showToast])
+
   /* ── 设定：渐进开放（从第几卷起揭晓）─────────────── */
 
-  const saveSettingVolume = useCallback(async (id: string, raw: string) => {
-    const v = raw.trim()
+  const saveSettingVolume = useCallback(async (id: string, raw: string) => {    const v = raw.trim()
     const n = v === '' ? null : Number(v)
     if (n != null && (!Number.isInteger(n) || n < 1 || n > 99)) {
       showToast('卷号需为 1–99 的整数；留空 = 全书可见', true)
@@ -1816,6 +1853,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                       <th style={{ width: 110 }}>建议回收</th>
                       <th style={{ width: 150 }}>出处摘录</th>
                       <th style={{ width: 80 }}>状态</th>
+                      <th style={{ width: 170 }}>复核</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1836,6 +1874,32 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                             {f.paidAt != null ? `已回收（第 ${f.paidAt} 章）` : '未回收'}
                           </span>
                         </td>
+                        <td>
+                          {f.stale ? (
+                            <span className={s.row}>
+                              <button
+                                className={s.btnSm}
+                                disabled={memoryBusy != null}
+                                onClick={() => void reviewMemory('foreshadow', f.id, 'keep')}
+                                title="这条伏笔仍然成立，只清掉待复核标记"
+                              >
+                                {memoryBusy === `foreshadow:${f.id}:keep` ? '处理中…' : '维持'}
+                              </button>
+                              <button
+                                className={s.btnPrimary}
+                                disabled={memoryBusy != null || f.sourceChapterNo == null}
+                                onClick={() => void reviewMemory('foreshadow', f.id, 'refresh')}
+                                title={f.sourceChapterNo == null
+                                  ? '没有出处章号，无法按正文重提取'
+                                  : `按第 ${f.sourceChapterNo} 章当前正文重写这条伏笔描述`}
+                              >
+                                {memoryBusy === `foreshadow:${f.id}:refresh` ? '重提取…' : '按正文更新'}
+                              </button>
+                            </span>
+                          ) : (
+                            <span className={s.tiny}>—</span>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1848,9 +1912,23 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
         {/* ── 设定 ── */}
         {tab === 'settings' && (
           <div className={s.col}>
-            <div className={s.hint}>设定由新书向导创建、随逐章「定稿回写」人工确认后维护，正文只读；唯一可改的是每条末尾的「从第几卷起揭晓」。出处章节被重写后条目会标记「待复核」。</div>
+            <div className={s.hint}>设定由新书向导创建、随逐章「定稿回写」人工确认后维护，正文只读；唯一可改的是每条末尾的「从第几卷起揭晓」。出处章节被重写后条目会标记「待复核」，此时生成时只给模型名字、不给内容——核完就恢复正常。</div>
+            <div className={s.row}>
+              <span className={s.grow} />
+              <button
+                className={staleOnly ? s.btnPrimary : s.btnSm}
+                onClick={() => setStaleOnly(v => !v)}
+                disabled={d.settings.every(x => !x.stale)}
+                title={d.settings.every(x => !x.stale) ? '当前没有待复核的设定' : '只列出出处章改动过、还没核对的设定'}
+              >
+                只看待复核（{d.settings.filter(x => x.stale).length}）
+              </button>
+            </div>
             {d.settings.length === 0 && <div className={s.tiny}>暂无设定记录。</div>}
-            {d.settings.map(st => (
+            {d.settings.length > 0 && staleOnly && d.settings.every(x => !x.stale) && (
+              <div className={s.tiny}>没有待复核的设定——出处章节改动过的条目都核完了。</div>
+            )}
+            {(staleOnly ? d.settings.filter(x => x.stale) : d.settings).map(st => (
               <div key={st.id} className={`${s.card} ${st.stale ? s.staleCard : ''}`}>
                 <div className={s.row}>
                   <span className={s.tag}>{SETTING_KIND_LABEL[st.kind] ?? st.kind}</span>
@@ -1908,6 +1986,36 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                       : '全书可见（留空不限制）'}
                   </span>
                 </div>
+                {st.stale && (
+                  <div className={s.row}>
+                    <span className={`${s.tag} ${s.tagWarn}`}>待复核</span>
+                    <span className={s.tiny}>
+                      出处章被你改过，这条设定可能已不准。
+                      {st.sourceChapterNo != null
+                        ? `按第 ${st.sourceChapterNo} 章当前正文重提取，或确认旧记录仍成立。`
+                        : '这条没有记下出处章号，只能维持原记录。'}
+                    </span>
+                    <span className={s.grow} />
+                    <button
+                      className={s.btnSm}
+                      disabled={memoryBusy != null}
+                      onClick={() => void reviewMemory('setting', st.id, 'keep')}
+                      title="旧记录仍然成立，只清掉待复核标记"
+                    >
+                      {memoryBusy === `setting:${st.id}:keep` ? '处理中…' : '维持原记录'}
+                    </button>
+                    <button
+                      className={s.btnPrimary}
+                      disabled={memoryBusy != null || st.sourceChapterNo == null}
+                      onClick={() => void reviewMemory('setting', st.id, 'refresh')}
+                      title={st.sourceChapterNo == null
+                        ? '没有出处章号，无法按正文重提取'
+                        : '调一次模型，按出处章当前正文重写这条摘要与摘录'}
+                    >
+                      {memoryBusy === `setting:${st.id}:refresh` ? '重提取中…' : '确认更新'}
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -2280,25 +2388,36 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
               )}
             </div>
 
-            {rep.staleForeshadows.length > 0 && (
-              <div className={s.runBox}>
-                {/* 逾期伏笔常常几十条，默认折叠：先给条数和前 3 条，别把有问题的章挤到屏幕外。 */}
-                <div className={s.row}>
-                  <span className={s.grow}>伏笔账提醒：{rep.staleForeshadows.length} 条伏笔已超过建议回收章号仍未回收</span>
-                  {rep.staleForeshadows.length > 3 && (
-                    <button className={s.btnSm} onClick={() => setForesOpen(v => !v)}>
-                      {foresOpen ? '收起' : `展开全部 ${rep.staleForeshadows.length} 条`}
-                    </button>
+            {rep.staleForeshadows.length > 0 && (() => {
+              // 服务端只给「逾期最久的前 20 条」，总数单独报——别让用户以为全书只有 20 条伏笔欠账。
+              const total = rep.staleForeshadowTotal ?? rep.staleForeshadows.length
+              const listed = rep.staleForeshadows.length
+              return (
+                <div className={s.runBox}>
+                  {/* 逾期伏笔是全书账，几十上百条：默认折叠只给前 3 条，别把有问题的章挤到屏幕外。 */}
+                  <div className={s.row}>
+                    <span className={s.grow}>
+                      伏笔账提醒：共 {total} 条伏笔已超过建议回收章号仍未回收
+                      {listed < total ? `（这里只列逾期最久的 ${listed} 条）` : ''}
+                    </span>
+                    {listed > 3 && (
+                      <button className={s.btnSm} onClick={() => setForesOpen(v => !v)}>
+                        {foresOpen ? '收起' : `展开这 ${listed} 条`}
+                      </button>
+                    )}
+                  </div>
+                  {(foresOpen ? rep.staleForeshadows : rep.staleForeshadows.slice(0, 3)).map((f, i) => (
+                    <div key={i} className={s.tiny}>· 第 {f.plantedAt} 章埋下：{f.desc}{f.suggestPayoffAt != null ? `（建议第 ${f.suggestPayoffAt} 章前后回收）` : ''}</div>
+                  ))}
+                  {!foresOpen && listed > 3 && (
+                    <div className={s.tiny}>…还有 {listed - 3} 条</div>
+                  )}
+                  {foresOpen && listed < total && (
+                    <div className={s.tiny}>另有 {total - listed} 条逾期更晚的未列出；处理完上面这些会自然排到前面。</div>
                   )}
                 </div>
-                {(foresOpen ? rep.staleForeshadows : rep.staleForeshadows.slice(0, 3)).map((f, i) => (
-                  <div key={i} className={s.tiny}>· 第 {f.plantedAt} 章埋下：{f.desc}{f.suggestPayoffAt != null ? `（建议第 ${f.suggestPayoffAt} 章前后回收）` : ''}</div>
-                ))}
-                {!foresOpen && rep.staleForeshadows.length > 3 && (
-                  <div className={s.tiny}>…还有 {rep.staleForeshadows.length - 3} 条</div>
-                )}
-              </div>
-            )}
+              )
+            })()}
 
             {rep.chapters.length > 0 && rep.chapters.every(c => c.ok && c.issues.length === 0) && (
               <div className={s.hint}>

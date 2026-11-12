@@ -947,3 +947,90 @@ export function parseCompressSummary(text: string): string | null {
   if (!raw || typeof raw['summary'] !== 'string' || !raw['summary'].trim()) return null
   return raw['summary'].trim().slice(0, 400)
 }
+
+// ------------------------------------------------------------------
+// 记忆条目复核（出处章被重写后，按当前正文重提取一条记录）
+// ------------------------------------------------------------------
+
+/** 一条待复核记忆（设定或伏笔）在 prompt 里的投影。 */
+export interface MemoryRefreshInput {
+  /** 条目类别：决定用词（设定 / 伏笔）。 */
+  kind: 'setting' | 'foreshadow'
+  /** 条目名（伏笔用描述的前 20 字）。 */
+  name: string
+  /** 旧摘要（伏笔是描述全文）。 */
+  oldSummary: string
+  /** 旧原文摘录（可能没有）。 */
+  oldQuote?: string
+  /** 出处章号与标题。 */
+  chapterNo: number
+  chapterTitle?: string
+  /** 出处章当前正文。 */
+  content: string
+}
+
+/** 复核结论：三态，避免「模型没话说」被当成「内容没变」。 */
+export type MemoryRefreshState = 'same' | 'updated' | 'absent'
+
+export interface MemoryRefreshResult {
+  /** false = 没拿到可解析的 JSON（调用方按失败处理，不改记忆也不清标记）。 */
+  parsed: boolean
+  state: MemoryRefreshState
+  /** 新的摘要（state='updated' 才有）。 */
+  summary?: string
+  /** 新的原文摘录（state='updated' 才有）。 */
+  quote?: string
+  /** 一句话判断依据（给用户看，说明为什么这么判）。 */
+  note?: string
+}
+
+/**
+ * 复核 prompt：只依据当前正文，判断这条旧记录「还成立 / 需要改写 / 已不存在」。
+ *
+ * 刻意不让模型输出「删除」：删记忆是高危动作，absent 只做提示，条目的去留始终由作者决定。
+ */
+export function buildMemoryRefreshPrompts(input: MemoryRefreshInput): string {
+  const label = input.kind === 'setting' ? '设定' : '伏笔'
+  const stateHint = input.kind === 'setting' ? '设定（人物/地点/物品/规则/关系）' : '伏笔（埋设的悬念）'
+  return [
+    '你在维护一部长篇小说的' + label + '台账。下面这条' + label + '是从旧版正文里提取的，但它的出处章节后来被重写了。',
+    '请只依据【当前正文】判断这条记录现在的状态，不要用常识补全，不要引入正文里没有的信息。',
+    '严格按 JSON 输出，不要输出任何其他文字：',
+    '{"state":"same|updated|absent","summary":"...","quote":"...","note":"..."}',
+    'state 取值：',
+    '- same：当前正文与旧摘要一致，不需要修改（summary/quote 可省略）',
+    '- updated：按当前正文改写 summary（≤120 字，只写正文支持的事实；伏笔写清「埋了什么、指向什么」），'
+      + 'quote 逐字摘取正文原句（≤60 字，必须能在正文里一字不差找到）',
+    '- absent：当前正文里找不到这条记录了（被删掉、或改成了别的东西）',
+    'note：一句话说明判断依据（≤40 字），会展示给作者。',
+    '',
+    '【条目类别】' + stateHint,
+    '【条目名】' + input.name,
+    '【旧摘要】' + (input.oldSummary.trim() || '（无）'),
+    '【旧摘录】' + (input.oldQuote?.trim() || '（无）'),
+    '',
+    '【当前正文（第 ' + input.chapterNo + ' 章' + (input.chapterTitle ? ' ' + input.chapterTitle : '') + '）】',
+    input.content,
+  ].join('\n')
+}
+
+/**
+ * 解析复核结果。state 缺失或非法 → `parsed:false`（调用方按「模型没答上来」处理，
+ * 既不更新记忆，也不清 stale 标记——静默清除等于把风险藏起来）。
+ */
+export function parseMemoryRefreshResult(text: string): MemoryRefreshResult {
+  const raw = parseJsonLoose<Record<string, unknown>>(text)
+  if (!raw) return { parsed: false, state: 'same' }
+  const st = raw['state']
+  if (st !== 'same' && st !== 'updated' && st !== 'absent') return { parsed: false, state: 'same' }
+  const summary = typeof raw['summary'] === 'string' ? raw['summary'].trim().slice(0, 300) : ''
+  const quote = typeof raw['quote'] === 'string' ? raw['quote'].trim().slice(0, 120) : ''
+  const note = typeof raw['note'] === 'string' ? raw['note'].trim().slice(0, 80) : ''
+  return {
+    parsed: true,
+    state: st,
+    ...(summary ? { summary } : {}),
+    ...(quote ? { quote } : {}),
+    ...(note ? { note } : {}),
+  }
+}

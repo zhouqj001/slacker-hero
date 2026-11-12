@@ -23,6 +23,15 @@ export const INSPECT_REPORT_MAX_BYTES = 400_000
 export const INSPECT_MAX_CHAPTERS = 200
 /** 单章问题条数上限（模型偶尔会一口气吐几十条，正文只有几处）。 */
 export const INSPECT_MAX_ISSUES_PER_CHAPTER = 30
+/**
+ * 报告里逾期伏笔的最大条数。
+ *
+ * 逾期伏笔是「全书」口径的账（`suggestPayoffAt < 本次检到第几章`），与检多少章无关：
+ * 一本 300 章的书能攒出几百条。实测一本只有 100 章的书跑完是 256 条、光这一项
+ * 就让 done 帧到 20KB+，弹窗要列 256 行——这不是报告，是噪音。
+ * 只给「逾期最久的前 N 条」，总数单独用 `staleForeshadowTotal` 报，用户知道有多少。
+ */
+export const INSPECT_MAX_STALE_FORESHADOWS = 20
 
 /** 未检章按原因分桶（plan 帧回给前端，解释「全书多少章、为什么只查了这些」）。 */
 export interface InspectSkipped {
@@ -77,7 +86,36 @@ export interface InspectReportRec {
   /** 去重后的 host 侧提示（模型回退等），空数组/undefined 表示全程用的是配置的模型。 */
   modelWarnings?: string[]
   chapters: InspectChapterRec[]
+  /** 逾期未回收伏笔（只留逾期最久的前 N 条，见 INSPECT_MAX_STALE_FORESHADOWS）。 */
   staleForeshadows: { desc: string; plantedAt: number; suggestPayoffAt?: number }[]
+  /** 逾期未回收伏笔的**总数**（含未列出的）：前端据此提示「共 N 条，仅列前 20」。 */
+  staleForeshadowTotal?: number
+}
+
+/** 逾期伏笔条目（报告里的伏笔条目形状）。 */
+export type StaleForeshadowRec = InspectReportRec['staleForeshadows'][number]
+
+/**
+ * 逾期伏笔排序 + 截断（纯函数）。
+ *
+ * 排序口径：`suggestPayoffAt` 小的在前（最该回收的排最前）；没有建议回收章的排最后，
+ * 其中埋得早的优先（`plantedAt` 升序）。同一章用 `desc` 定序，保证结果稳定可复现
+ * （否则同一份数据每次刷新顺序都不一样，用户会以为报告在变）。
+ */
+export function pickStaleForeshadows(
+  list: readonly StaleForeshadowRec[],
+  max: number = INSPECT_MAX_STALE_FORESHADOWS,
+): { kept: StaleForeshadowRec[]; total: number } {
+  const sorted = [...list].sort((a, b) => {
+    const ap = a.suggestPayoffAt
+    const bp = b.suggestPayoffAt
+    if (ap != null && bp != null && ap !== bp) return ap - bp
+    if (ap != null && bp == null) return -1
+    if (ap == null && bp != null) return 1
+    if (a.plantedAt !== b.plantedAt) return a.plantedAt - b.plantedAt
+    return a.desc.localeCompare(b.desc)
+  })
+  return { kept: sorted.slice(0, Math.max(0, max)), total: sorted.length }
 }
 
 /** 大字符串指纹（FNV-1a 32 位 + 长度）：只用于判断正文是否变动，不做安全用途。 */
@@ -163,9 +201,13 @@ export function limitInspectReport(rec: InspectReportRec, maxBytes = INSPECT_REP
     : rec.chapters
   const droppedChapters = rec.chapters.length - capped.length
 
+  // 伏笔账是全书口径（与这次检了多少章无关）：只留逾期最久的前 N 条，总数照实报。
+  const fores = pickStaleForeshadows(rec.staleForeshadows)
+
   let cur: InspectReportRec = {
     ...rec,
-    staleForeshadows: rec.staleForeshadows.slice(0, 300),
+    staleForeshadows: fores.kept,
+    staleForeshadowTotal: fores.total,
     chapterHashes: rec.chapterHashes?.slice(0, 2000),
     chapters: capped.map(c => ({ ...c, issues: c.issues.slice(0, INSPECT_MAX_ISSUES_PER_CHAPTER) })),
     ...(droppedChapters > 0 ? { trimmed: 'chapters' as const, droppedChapters } : {}),
