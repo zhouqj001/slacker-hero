@@ -10,8 +10,11 @@ import { writerRoutes } from './api.ts'
 import { Config, type WriterConfig } from './config.ts'
 import { browserPool } from './platforms/browser.ts'
 
-/** Services required by the writer host half (provided by dsh base bundles). */
-export const inject = ['storageDomain', 'connection', 'sessionController']
+/**
+ * Services required by the writer host half (provided by dsh base bundles).
+ * `llm` 只用于模型目录/分工配置（设置页下拉）；取不到时 api.ts 会退化为手填。
+ */
+export const inject = ['storageDomain', 'connection', 'sessionController', 'llm']
 
 /** zod Config schema（cordis StandardSchemaV1），见 config.ts。 */
 export { Config }

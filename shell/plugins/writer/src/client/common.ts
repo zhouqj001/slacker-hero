@@ -218,6 +218,92 @@ export interface InspectIssue {
   evidence?: string
 }
 
+/** 体检未覆盖的章按原因分桶（解释「为什么只查了这些」）。 */
+export interface InspectSkipped {
+  /** 未定稿（drafted/pending），随时可能重写，不检。 */
+  notFinal: number
+  /** 已定稿但正文为空。 */
+  empty: number
+  /** 大纲里没有对应章纲。 */
+  noBeat: number
+}
+
+/** 单章体检结果（ok=false = 模型失败/输出不可解析，与「没问题」区分）。 */
+export interface InspectChapterResult {
+  no: number
+  ok: boolean
+  failureCode?: string
+  failureZh?: string
+  failureAction?: string
+  ms: number
+  words: number
+  /** 本章送审段数（长章自动分段）。 */
+  segments: number
+  /** 实际调用次数（含重试）。 */
+  attempts: number
+  /** host 侧提示（如「审稿模型不可用，已回退默认模型」）。 */
+  warns?: string[]
+  /** 体检时的正文指纹（用于判断报告是否过期）。 */
+  contentHash?: string
+  issues: InspectIssue[]
+}
+
+/** 报告过期信息（服务端读时计算，不写回）。 */
+export interface InspectStaleInfo {
+  /** 大纲已变（章数/定稿数/目标字数）。 */
+  outlineChanged: boolean
+  /** 体检后正文又改过的章号。 */
+  changed: number[]
+  /** 报告里记录过、但正文已被删除/清空的章号。 */
+  missing: number[]
+}
+
+/** 一次体检的完整报告（服务端 global KV 保留最近一次，可跨会话回看）。 */
+export interface InspectReportRec {
+  bookId: string
+  ts: number
+  from: number
+  to: number
+  /** 全书章纲最大章号。 */
+  bookChapters: number
+  /** 本次计划体检章数。 */
+  total: number
+  /** 已完成审查的章数（含失败章）。 */
+  inspected: number
+  /** 失败章数（模型报错/输出不可解析）。 */
+  failed: number
+  issueCount: number
+  /** 是否被手动中止（中止也保存已检部分）。 */
+  aborted: boolean
+  elapsedMs: number
+  skipped: InspectSkipped
+  /** 大纲指纹（与当前大纲不一致说明报告基于旧大纲）。 */
+  outlineSig?: string
+  /** 全部已检章的正文指纹（含无问题的章，用于判断报告是否过期）。 */
+  chapterHashes?: { no: number; h: string }[]
+  /** 体积瘦身标记：报告过大时被裁剪过，明细可能不全。 */
+  trimmed?: 'evidence' | 'issues' | 'chapters' | 'all'
+  /** 被省略明细的章数（统计字段仍为全量）。 */
+  droppedChapters?: number
+  /** 去重后的 host 侧提示（模型回退等）。 */
+  modelWarnings?: string[]
+  chapters: InspectChapterResult[]
+  staleForeshadows: { desc: string; plantedAt: number; suggestPayoffAt?: number }[]
+  /** 读报告时计算的过期信息（历史报告才有；本次跑到的不带）。 */
+  stale?: InspectStaleInfo
+}
+
+/** 体检进行中状态（多窗口/重进页面时查询，避免重复开跑）。 */
+export interface InspectStatus {
+  running: boolean
+  startedAt?: number
+  total?: number
+  inspected?: number
+  failed?: number
+  issues?: number
+  currentNo?: number | null
+}
+
 /** 粗筛统计项（句长方差等；质检报告与审稿校准共用）。 */
 export interface QualityStats {
   sentenceStd: number

@@ -4,14 +4,18 @@
  * 大纲 = 卷/章纲总览 + 续排与开新卷（SSE 提案人工确认）+ 伏笔账；
  * 设定 = 只读（由向导与定稿回写维护）；记忆 = 全局摘要编辑 + 待确认条目逐条入册。
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   BeatsProposal,
   BookDetail,
   Chapter,
   ChapterListItem,
   ChapterReview,
+  InspectChapterResult,
   InspectIssue,
+  InspectReportRec,
+  InspectSkipped,
+  InspectStatus,
   PendingRec,
   QualityGrade,
   QualityReport,
@@ -93,15 +97,93 @@ interface BookRunState {
   finished: boolean
 }
 
-/** 全书体检的前端进度态。 */
+/** 全书体检的前端进度态（逐章累积，中止也保留已检部分）。 */
 interface InspectRunState {
+  /** 计划体检章数。 */
   total: number
+  /** 已完成审查章数（含失败章）。 */
   inspected: number
+  /** 失败章数（模型报错/输出不可解析）。 */
+  failed: number
+  /** 累计问题数。 */
   issues: number
   message: string
   phase: 'run' | 'done'
-  /** 完成后的按章分组问题（报告关闭后可从进度框重开）。 */
-  report: { no: number; issues: InspectIssue[] }[]
+  /** 已检结果：每章 done 即追加，停止后可直接查看，不必等整体完成。 */
+  report: InspectChapterResult[]
+  skipped: InspectSkipped | null
+  /** 体检区间（plan 帧回给；中止报告也要能显示范围）。 */
+  from: number
+  to: number
+  /** 全书章纲最大章号（解释「总共多少章、为什么只检这些」）。 */
+  bookChapters: number
+  startedAt: number
+  elapsedMs: number
+  currentNo: number | null
+  currentIndex: number
+  aborted: boolean
+  /** host 侧提示（模型回退等），有值说明结论未必来自你配的审稿模型。 */
+  warns: string[]
+}
+
+/** 体检报告筛选维度。 */
+type InspectFilter = 'all' | 'high' | 'mid' | 'low' | 'failed'
+
+const INSPECT_FILTERS: { id: InspectFilter; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'high', label: '严重' },
+  { id: 'mid', label: '疑似' },
+  { id: 'low', label: '轻微' },
+  { id: 'failed', label: '审查失败' },
+]
+
+/** 报告被体积兜底裁剪时的说明（哪种精简方式）。 */
+const INSPECT_TRIM_LABEL: Record<NonNullable<InspectReportRec['trimmed']>, string> = {
+  evidence: '已省略原文摘录',
+  issues: '每章只保留前 12 条问题',
+  chapters: '只保留问题最多/失败的章',
+  all: '明细全部省略',
+}
+
+/** 章号列表 → 一句话（过长只列前 8 个，避免横幅刷屏）。 */
+function fmtNoList(list: number[]): string {
+  return list.length <= 8 ? list.join('、') : `${list.slice(0, 8).join('、')} 等 ${list.length} 章`
+}
+
+/** 毫秒 → 人读耗时。 */
+function fmtDur(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000))
+  if (sec < 60) return `${sec} 秒`
+  const min = Math.floor(sec / 60)
+  return `${min} 分 ${sec % 60} 秒`
+}
+
+/** 未检章原因 → 一句话（空串 = 全书都已检）。 */
+function skippedText(sk: InspectSkipped | null | undefined): string {
+  if (!sk) return ''
+  const parts: string[] = []
+  if (sk.notFinal > 0) parts.push(`${sk.notFinal} 章未定稿`)
+  if (sk.empty > 0) parts.push(`${sk.empty} 章无正文`)
+  if (sk.noBeat > 0) parts.push(`${sk.noBeat} 章无章纲`)
+  return parts.join(' · ')
+}
+
+/**
+ * 报告明细为空时的说明文案。
+ * 落库前 compactInspectReport 会丢掉所有「通过章」（只留统计），所以「零问题」的报告
+ * chapters 本来就该是空数组——不能因此显示「没有结果」，否则一次成功的体检看起来像失败了。
+ */
+function reportEmptyText(rep: InspectReportRec): string {
+  if (rep.inspected === 0) {
+    return rep.aborted ? '本次体检已停止，尚未审查任何章节。' : '没有可展示的章节结果。'
+  }
+  if (rep.failed > 0) {
+    return `已检 ${rep.inspected} 章：${rep.failed} 章审查失败（切到「审查失败」查看原因），其余未发现问题。`
+  }
+  if (rep.issueCount > 0) {
+    return `已检 ${rep.inspected} 章，共 ${rep.issueCount} 个问题，但明细未保留（报告过大已精简，统计仍为全量）。`
+  }
+  return `已检 ${rep.inspected} 章，未发现问题。${rep.aborted ? '（本次中途停止，其余章未检）' : ''}`
 }
 
 /** 按任务分模型（plan ③）三档。 */
@@ -182,13 +264,33 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
   const [bookRun, setBookRun] = useState<BookRunState | null>(null)
   const bookAbort = useRef<AbortController | null>(null)
 
-  // ── 全书体检（只读快检，与批量成书互斥） ──
+  // ── 全书体检（与批量成书互斥；报告落库，可跨会话回看） ──
   const [inspectConfirm, setInspectConfirm] = useState(false)
+  /** 体检区间下限（默认全书）。整本重跑太贵，长书按段落体检才实用。 */
+  const [inspectFrom, setInspectFrom] = useState(1)
+  /** 体检区间上限；0 表示「到全书最后一章」（后端缺省即 maxNo）。 */
+  const [inspectTo, setInspectTo] = useState(0)
   const inspectAbort = useRef<AbortController | null>(null)
+  /**
+   * 本窗口是否正在体检。
+   * 不能靠 inspectAbort.current 推断：它完成后不会自动变空，
+   * 会导致「本窗口跑过一次后，另一窗口开跑时这里始终认为自己在跑」，
+   * 横幅与按钮禁用全部失效。
+   */
+  const inspectMine = useRef(false)
   const [inspectRun, setInspectRun] = useState<InspectRunState | null>(null)
-  // 体检报告：按章分组的 issue 列表 + 伏笔账逾期提醒；null = 不展示
-  const [inspectReport, setInspectReport] = useState<{ no: number; issues: InspectIssue[] }[] | null>(null)
-  const [staleFores, setStaleFores] = useState<{ desc: string; plantedAt: number; suggestPayoffAt?: number }[]>([])
+  /** 弹窗展示的报告（完成帧 / 上次历史 / 中止时的已检部分）。 */
+  const [inspectReport, setInspectReport] = useState<InspectReportRec | null>(null)
+  /** 逾期伏笔列表是否展开（默认折叠，几十条时会淹没正文问题）。 */
+  const [foresOpen, setForesOpen] = useState(false)
+  /** 服务端保存的最近一次报告（章节列表标记 + 「上次报告」入口）。 */
+  const [inspectHistory, setInspectHistory] = useState<InspectReportRec | null>(null)
+  /** 别处（另一个窗口/上一个页面实例）正在跑这本书的体检。 */
+  const [inspectAway, setInspectAway] = useState<InspectStatus | null>(null)
+  /** 触发「别处体检」状态重新轮询（收到 BUSY 帧时说明另一个窗口刚开跑）。 */
+  const [awayPoll, setAwayPoll] = useState(0)
+  const [inspectFilter, setInspectFilter] = useState<InspectFilter>('all')
+  const [inspectElapsed, setInspectElapsed] = useState(0)
 
   // ── 日志 ──
   const [logs, setLogs] = useState<WriterLog[]>([])
@@ -201,6 +303,37 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
 
   const book = detail?.book ?? null
   const account = accounts.find(a => a.id === book?.accountId) ?? null
+  /** 章纲最大章号：体检区间输入的上限。 */
+  const maxBeatNo = useMemo(
+    () => book?.outline.beats.reduce((m, b) => Math.max(m, b.no), 0) ?? 0,
+    [book],
+  )
+
+  /** 章节列表上的体检标记：优先用本次会话结果，其次用上次落库的报告。 */
+  const inspectMarks = useMemo(() => {
+    const src = inspectRun && inspectRun.report.length > 0 ? inspectRun.report : (inspectHistory?.chapters ?? [])
+    const map = new Map<number, { high: number; mid: number; low: number; failed: boolean }>()
+    for (const c of src) {
+      const m = { high: 0, mid: 0, low: 0, failed: !c.ok }
+      for (const it of c.issues) m[it.severity]++
+      map.set(c.no, m)
+    }
+    return map
+  }, [inspectHistory, inspectRun])
+
+  /** 报告筛选计数（弹窗筛选 chip 角标）。 */
+  const inspectCounts = useMemo(() => {
+    const counts: Record<InspectFilter, number> = { all: 0, high: 0, mid: 0, low: 0, failed: 0 }
+    if (!inspectReport) return counts
+    for (const c of inspectReport.chapters) {
+      if (!c.ok) counts.failed++
+      for (const it of c.issues) {
+        counts[it.severity]++
+        counts.all++
+      }
+    }
+    return counts
+  }, [inspectReport])
 
   const reloadDetail = useCallback(() => {
     void apiGet<BookDetail>(`/api/writer/book?id=${encodeURIComponent(bookId)}`)
@@ -227,6 +360,55 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       inspectAbort.current?.abort()
     }
   }, [reloadChapters, reloadDetail])
+
+  // 上次体检报告：打开页面即回读（章节列表标记 + 「上次报告」入口）
+  const reloadInspectHistory = useCallback(() => {
+    void apiGet<InspectReportRec | null>(`/api/writer/inspect/report?bookId=${encodeURIComponent(bookId)}`)
+      .then(r => setInspectHistory(r && Array.isArray(r.chapters) ? r : null))
+      .catch(() => { /* 无历史报告不影响写作 */ })
+  }, [bookId])
+
+  useEffect(() => {
+    setInspectHistory(null)
+    reloadInspectHistory()
+  }, [reloadInspectHistory])
+
+  // 别处正在体检？进页面/切书时查一次，运行中则轮询跟随——避免第二个窗口再开一遍（重复扣额度、
+  // 后结束的那次还会覆盖前一次报告）。本地自己发起的那次不算「别处」。
+  useEffect(() => {
+    setInspectAway(null)
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let wasRunning = false
+    const poll = (): void => {
+      void apiGet<InspectStatus>(`/api/writer/inspect/status?bookId=${encodeURIComponent(bookId)}`)
+        .then(st => {
+          if (stopped) return
+          const mine = inspectMine.current
+          if (st.running && !mine) {
+            wasRunning = true
+            setInspectAway(st)
+            timer = setTimeout(poll, 3000)
+            return
+          }
+          setInspectAway(null)
+          // 别处刚跑完：把落库的报告读回来（否则列表标记/上次报告还是旧的）
+          if (wasRunning) { wasRunning = false; reloadInspectHistory() }
+        })
+        .catch(() => { /* 查询失败不影响写作 */ })
+    }
+    poll()
+    return () => { stopped = true; if (timer) clearTimeout(timer) }
+  }, [awayPoll, bookId, reloadInspectHistory])
+
+  // 体检计时（仅 run 阶段跳秒；不参与进度帧更新）
+  useEffect(() => {
+    if (!inspectRun || inspectRun.phase !== 'run') return
+    const startedAt = inspectRun.startedAt
+    setInspectElapsed(Date.now() - startedAt)
+    const timer = setInterval(() => setInspectElapsed(Date.now() - startedAt), 1000)
+    return () => clearInterval(timer)
+  }, [inspectRun?.phase, inspectRun?.startedAt])
 
   useEffect(() => {
     setMemDraft(book?.memorySummary ?? '')
@@ -628,7 +810,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
 
   // ── 全书体检 ──
 
-  /** 全书体检：逐章跨章一致性快检（只读，不写库），完成后弹报告。 */
+  /** 全书体检：逐章跨章一致性快检（报告落库，不写正文；完成后弹报告，中止也保留已检部分）。 */
   const startInspect = useCallback(() => {
     if (bookRun?.phase === 'run' || gen) {
       showToast('正在写作中，请先完成再体检', true)
@@ -637,40 +819,146 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
     inspectAbort.current?.abort()
     const ctrl = new AbortController()
     inspectAbort.current = ctrl
-    const results: { no: number; issues: InspectIssue[] }[] = []
+    inspectMine.current = true
+    const results: InspectChapterResult[] = []
+    const startedAt = Date.now()
     setInspectReport(null)
-    setStaleFores([])
-    setInspectRun({ total: 0, inspected: 0, issues: 0, message: '正在准备…', phase: 'run', report: [] })
-    void postSse('/api/writer/inspect/book', { bookId }, frame => {
-      if (frame['type'] === 'plan') {
+    setInspectFilter('all')
+    setInspectElapsed(0)
+    setInspectRun({
+      total: 0, inspected: 0, failed: 0, issues: 0, message: '正在准备…', phase: 'run',
+      report: [], warns: [], skipped: null, from: 0, to: 0, bookChapters: 0, startedAt, elapsedMs: 0, currentNo: null, currentIndex: 0, aborted: false,
+    })
+    const range = {
+      ...(inspectFrom > 1 ? { from: inspectFrom } : {}),
+      ...(inspectTo > 0 ? { to: inspectTo } : {}),
+    }
+    void postSse('/api/writer/inspect/book', { bookId, ...range }, frame => {
+      const type = frameStr(frame, 'type')
+      if (type === 'plan') {
         const total = frameNum(frame, 'total') ?? 0
-        setInspectRun({ total, inspected: 0, issues: 0, message: total > 0 ? `共 ${total} 章待检…` : '没有已定稿的章可检', phase: 'run', report: [] })
-        if (total === 0) return true
+        const bookChapters = frameNum(frame, 'bookChapters') ?? 0
+        const skipped = frameObj<InspectSkipped>(frame, 'skipped') ?? { notFinal: 0, empty: 0, noBeat: 0 }
+        const from = frameNum(frame, 'from') ?? 0
+        const to = frameNum(frame, 'to') ?? 0
+        if (total === 0) {
+          // 没有可检的章时服务端会立刻结束流：这里必须自己把 phase 转 done，
+          // 否则进度条与「停止」按钮会一直挂在页面上（readSse 结束后没有其它回调）。
+          const why = skippedText(skipped)
+          setInspectRun(r => r ? {
+            ...r,
+            phase: 'done',
+            total: 0, bookChapters, skipped, from, to,
+            message: why === ''
+              ? '没有可检的章：区间内没有已定稿且带正文的章节'
+              : `没有可检的章：${why}（只检已定稿且有正文的章节）`,
+          } : r)
+          return true
+        }
+        setInspectRun(r => r ? {
+          ...r, total, bookChapters, skipped, from, to,
+          message: `共 ${total} 章待检…`,
+        } : r)
         return false
       }
-      if (frame['type'] === 'chapter/start') {
+      if (type === 'chapter/start') {
         const no = frameNum(frame, 'no') ?? 0
-        setInspectRun(r => r ? { ...r, message: `正在体检第 ${no} 章…` } : r)
+        const index = frameNum(frame, 'index') ?? 0
+        setInspectRun(r => r ? { ...r, currentNo: no, currentIndex: index, message: `正在体检第 ${no} 章…` } : r)
         return false
       }
-      if (frame['type'] === 'chapter/done') {
+      if (type === 'chapter/retry') {
         const no = frameNum(frame, 'no') ?? 0
-        const issues = frameObj<InspectIssue[]>(frame, 'issues') ?? []
-        if (issues.length > 0) results.push({ no, issues })
-        setInspectRun(r => r ? { ...r, inspected: r.inspected + 1, issues: r.issues + issues.length, message: `第 ${no} 章完成，累计 ${r.issues + issues.length} 个问题` } : r)
+        const attempt = frameNum(frame, 'attempt') ?? 1
+        const reason = frameStr(frame, 'reason') || '输出不可解析'
+        setInspectRun(r => r ? { ...r, message: `第 ${no} 章审查失败（${reason}），第 ${attempt} 次重试…` } : r)
         return false
       }
-      if (frame['type'] === 'done') {
-        const inspected = frameNum(frame, 'inspected') ?? 0
-        const issueTotal = frameNum(frame, 'issues') ?? 0
-        setStaleFores(frameObj<{ desc: string; plantedAt: number; suggestPayoffAt?: number }[]>(frame, 'staleForeshadows') ?? [])
-        const report = [...results].sort((a, b) => a.no - b.no)
-        setInspectRun({ total: inspected, inspected, issues: issueTotal, message: `体检完成：${inspected} 章共 ${issueTotal} 个问题`, phase: 'done', report })
-        if (issueTotal > 0) setInspectReport(report)
+      if (type === 'chapter/done') {
+        const rec: InspectChapterResult = {
+          no: frameNum(frame, 'no') ?? 0,
+          ok: frame['ok'] === true,
+          failureCode: frameStr(frame, 'failureCode') || undefined,
+          failureZh: frameStr(frame, 'failureZh') || undefined,
+          failureAction: frameStr(frame, 'failureAction') || undefined,
+          ms: frameNum(frame, 'ms') ?? 0,
+          words: frameNum(frame, 'words') ?? 0,
+          segments: frameNum(frame, 'segments') ?? 1,
+          attempts: frameNum(frame, 'attempts') ?? 0,
+          warns: frameObj<string[]>(frame, 'warns') ?? undefined,
+          contentHash: frameStr(frame, 'contentHash') || undefined,
+          issues: frameObj<InspectIssue[]>(frame, 'issues') ?? [],
+        }
+        results.push(rec)
+        setInspectRun(r => r ? {
+          ...r,
+          inspected: r.inspected + 1,
+          failed: r.failed + (rec.ok ? 0 : 1),
+          issues: r.issues + rec.issues.length,
+          report: [...r.report, rec],
+          warns: [...new Set([...r.warns, ...(rec.warns ?? [])])],
+          message: rec.ok
+            ? `第 ${rec.no} 章完成：${rec.issues.length} 个问题`
+            : `第 ${rec.no} 章审查失败：${rec.failureZh ?? '未知原因'}`,
+        } : r)
+        return false
+      }
+      if (type === 'done') {
+        const report: InspectReportRec = {
+          bookId,
+          ts: frameNum(frame, 'ts') ?? startedAt,
+          from: frameNum(frame, 'from') ?? 0,
+          to: frameNum(frame, 'to') ?? 0,
+          bookChapters: frameNum(frame, 'bookChapters') ?? 0,
+          total: frameNum(frame, 'total') ?? results.length,
+          inspected: frameNum(frame, 'inspected') ?? results.length,
+          failed: frameNum(frame, 'failed') ?? results.filter(c => !c.ok).length,
+          issueCount: frameNum(frame, 'issueCount') ?? results.reduce((n, c) => n + c.issues.length, 0),
+          aborted: frame['aborted'] === true,
+          elapsedMs: frameNum(frame, 'elapsedMs') ?? (Date.now() - startedAt),
+          skipped: frameObj<InspectSkipped>(frame, 'skipped') ?? { notFinal: 0, empty: 0, noBeat: 0 },
+          outlineSig: frameStr(frame, 'outlineSig') || undefined,
+          trimmed: (frameStr(frame, 'trimmed') || undefined) as InspectReportRec['trimmed'],
+          droppedChapters: frameNum(frame, 'droppedChapters') ?? undefined,
+          modelWarnings: frameObj<string[]>(frame, 'modelWarnings') ?? undefined,
+          chapters: frameObj<InspectChapterResult[]>(frame, 'chapters') ?? results,
+          staleForeshadows: frameObj<InspectReportRec['staleForeshadows']>(frame, 'staleForeshadows') ?? [],
+        }
+        setInspectHistory(report)
+        setInspectRun(r => r ? {
+          ...r,
+          phase: 'done',
+          total: report.total,
+          inspected: report.inspected,
+          failed: report.failed,
+          issues: report.issueCount,
+          report: report.chapters,
+          elapsedMs: report.elapsedMs,
+          aborted: report.aborted,
+          currentNo: null,
+          message: `体检完成：${report.inspected}/${report.total} 章 · ${report.issueCount} 个问题${report.failed > 0 ? ` · ${report.failed} 章失败` : ''}`,
+        } : r)
+        if (report.issueCount > 0 || report.failed > 0) {
+          setInspectFilter('all')
+          setInspectReport(report)
+        }
         return true
       }
-      if (frame['type'] === 'error') {
-        setInspectRun(r => r ? { ...r, phase: 'done', message: `体检失败：${frameStr(frame, 'message') || '服务错误'}` } : r)
+      if (type === 'error') {
+        const code = frameStr(frame, 'code')
+        const msg = frameStr(frame, 'message') || '服务错误'
+        setInspectRun(r => r ? {
+          ...r,
+          phase: 'done',
+          // BUSY：别处正在体检，不是失败，提示语不要再套「体检失败」
+          message: code === 'BUSY' ? msg : `体检失败：${msg}`,
+        } : r)
+        if (code === 'BUSY') {
+          const run = frameObj<{ startedAt: number; total: number; inspected: number; failed: number; issues: number; currentNo: number | null }>(frame, 'running')
+          if (run) setInspectAway({ running: true, ...run })
+          // 让状态轮询接上（否则横幅停在「已检 N 章」不再更新）
+          setAwayPoll(v => v + 1)
+        }
         return true
       }
       return false
@@ -678,14 +966,142 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       if (!ctrl.signal.aborted) {
         setInspectRun(r => r ? { ...r, phase: 'done', message: `连接中断：${errMsg(err)}` } : r)
       }
+    }).finally(() => {
+      // 只清理自己这一次：停止后立刻重开时，新连接的 ctrl 不能被旧的收尾误清。
+      if (inspectAbort.current !== ctrl) return
+      inspectAbort.current = null
+      inspectMine.current = false
+      // 体检结束后重新查一次「别处是否正在体检」，让别的窗口开跑时本窗口能立刻出横幅。
+      setAwayPoll(v => v + 1)
     })
-  }, [bookId, bookRun, gen, showToast])
+  }, [bookId, bookRun, gen, showToast, inspectFrom, inspectTo])
 
-  /** 体检只读，直接断开即可（服务端随请求中止）。 */
+  /** 当前进度态 → 报告对象（完成/中止/失败都能复用，保证「随时可看」）。 */
+  const inspectReportOf = useCallback((r: InspectRunState): InspectReportRec => ({
+    bookId,
+    ts: r.startedAt,
+    from: r.from,
+    to: r.to,
+    bookChapters: r.bookChapters,
+    total: r.total,
+    inspected: r.inspected,
+    failed: r.failed,
+    issueCount: r.issues,
+    aborted: r.aborted,
+    elapsedMs: r.elapsedMs > 0 ? r.elapsedMs : Date.now() - r.startedAt,
+    skipped: r.skipped ?? { notFinal: 0, empty: 0, noBeat: 0 },
+    modelWarnings: r.warns.length > 0 ? r.warns : undefined,
+    chapters: [...r.report].sort((a, b) => a.no - b.no),
+    staleForeshadows: inspectHistory?.staleForeshadows ?? [],
+  }), [bookId, inspectHistory])
+
+  /** 停止体检：断开连接，已检部分立即转成可查看的报告（服务端同样已落库）。 */
   const stopInspect = useCallback(() => {
     inspectAbort.current?.abort()
-    setInspectRun(r => r ? { ...r, phase: 'done', message: '体检已停止' } : r)
-  }, [])
+    const cur = inspectRun
+    setInspectRun(r => r ? {
+      ...r,
+      phase: 'done',
+      aborted: true,
+      elapsedMs: Date.now() - r.startedAt,
+      message: `体检已停止：已检 ${r.inspected}/${r.total} 章 · ${r.issues} 个问题${r.failed > 0 ? ` · ${r.failed} 章失败` : ''}`,
+    } : r)
+    if (cur && cur.report.length > 0) {
+      setInspectFilter('all')
+      // 注意：cur 是 setState 之前的快照，aborted/elapsedMs 必须显式覆盖，
+      // 否则报告徽标会显示「已完成」而不是「已停止」。
+      setInspectReport(inspectReportOf({ ...cur, aborted: true, elapsedMs: Date.now() - cur.startedAt }))
+    }
+  }, [inspectReportOf, inspectRun])
+
+  /** 报告章号 → 直接在编辑器打开该章（顺手改）。 */
+  const jumpToChapter = useCallback((no: number) => {
+    setInspectReport(null)
+    openChapter(no)
+  }, [openChapter])
+
+  /** 复制报告为 Markdown（贴笔记/发给协作者对照改稿）。 */
+  const copyInspectReport = useCallback(async () => {
+    const rep = inspectReport
+    if (!rep) return
+    const lines: string[] = [`# 全书体检报告 ·《${book?.name ?? ''}》`, '']
+    lines.push(`- 时间：${fmtTime(rep.ts)}`)
+    lines.push(`- 范围：第 ${rep.from}–${rep.to} 章（全书 ${rep.bookChapters} 章，本次计划检 ${rep.total} 章）`)
+    lines.push(`- 结果：已检 ${rep.inspected}/${rep.total} 章 · 问题 ${rep.issueCount} 个 · 失败 ${rep.failed} 章 · 耗时 ${fmtDur(rep.elapsedMs)}${rep.aborted ? ' · 中途停止' : ''}`)
+    const sk = skippedText(rep.skipped)
+    if (sk) lines.push(`- 未检：${sk}`)
+    if ((rep.modelWarnings ?? []).length > 0) lines.push(`- 模型提示：${(rep.modelWarnings ?? []).join('；')}`)
+    if (rep.stale && (rep.stale.outlineChanged || rep.stale.changed.length > 0 || rep.stale.missing.length > 0)) {
+      const bits = [
+        rep.stale.outlineChanged ? '大纲/定稿状态已变' : '',
+        rep.stale.changed.length > 0 ? `第 ${fmtNoList(rep.stale.changed)} 章正文已改` : '',
+        rep.stale.missing.length > 0 ? `第 ${fmtNoList(rep.stale.missing)} 章正文已删/清空` : '',
+      ].filter(Boolean)
+      lines.push(`- ⚠ 报告已过期：${bits.join('；')}`)
+    }
+    if (rep.trimmed) {
+      lines.push(`- 报告过大已精简：${INSPECT_TRIM_LABEL[rep.trimmed]}${rep.droppedChapters ? `，${rep.droppedChapters} 章明细未保留` : ''}`)
+    }
+    if (rep.staleForeshadows.length > 0) {
+      lines.push('', '## 伏笔逾期未回收')
+      for (const f of rep.staleForeshadows) {
+        lines.push(`- 第 ${f.plantedAt} 章埋下：${f.desc}${f.suggestPayoffAt != null ? `（建议第 ${f.suggestPayoffAt} 章前后回收）` : ''}`)
+      }
+    }
+    // 零问题/明细被精简时没有章节卡片可列，结论要单独写一行，否则导出的 md 只有统计没有结论。
+    if (rep.chapters.length === 0 && rep.inspected > 0) {
+      lines.push('', '## 结论')
+      lines.push(rep.issueCount === 0 && rep.failed === 0
+        ? `已检 ${rep.inspected} 章，未发现问题。`
+        : `已检 ${rep.inspected} 章：问题 ${rep.issueCount} 个 · 失败 ${rep.failed} 章（明细未保留）。`)
+    }
+    for (const c of rep.chapters) {
+      if (c.ok && c.issues.length === 0) continue
+      lines.push('', `## 第 ${c.no} 章${c.ok ? `（${c.issues.length} 个问题）` : '（审查失败）'}`)
+      if (!c.ok) lines.push(`- 失败原因：${c.failureZh ?? '未知'}${c.failureAction ? `（${c.failureAction}）` : ''}`)
+      for (const it of c.issues) {
+        const ev = it.evidence ? `（原文：「${it.evidence}」）` : ''
+        lines.push(`- [${INSPECT_SEVERITY_LABEL[it.severity]}·${INSPECT_TYPE_LABEL[it.type]}] ${it.message}${ev}`)
+      }
+    }
+    const text = lines.join('\n')
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        // Tauri webview 下 clipboard API 可能不可用：退回隐藏 textarea + execCommand
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(ta)
+        if (!ok) throw new Error('copy failed')
+      }
+      showToast('报告已复制为 Markdown')
+    } catch {
+      showToast('复制失败：当前环境不允许访问剪贴板', true)
+    }
+  }, [book?.name, inspectReport, showToast])
+
+  /** 清除落库的体检报告（只删报告，不动正文/设定/记忆）。 */
+  const clearInspectReport = useCallback(async () => {
+    if (inspectRun?.phase === 'run') {
+      showToast('体检进行中，请先停止再清除记录', true)
+      return
+    }
+    try {
+      await apiPost('/api/writer/inspect/report/clear', { bookId })
+      setInspectReport(null)
+      setInspectHistory(null)
+      setInspectRun(null)
+      showToast('体检报告已清除')
+    } catch (err) {
+      showToast(errMsg(err), true)
+    }
+  }, [bookId, inspectRun, showToast])
 
   /** LLM 审稿：合并 AI 味 / 不确定密度 / 连续性，一次同步调用。 */
   const reviewChapter = useCallback(async () => {
@@ -925,7 +1341,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
 
   const pendingBeatNo = book.outline.beats.find(b => b.status === 'pending')?.no ?? null
   const bookBusy = bookRun != null && bookRun.phase === 'run'
-  const inspectBusy = inspectRun != null && inspectRun.phase === 'run'
+  const inspectBusy = (inspectRun != null && inspectRun.phase === 'run') || inspectAway != null
 
   /** 待确认条目正文的纯文本渲染。 */
   const pendingBody = (p: PendingRec): string => {
@@ -996,8 +1412,17 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                 <button
                   className={s.btn}
                   disabled={gen != null || bookBusy || inspectBusy}
+                  title={inspectAway ? '另一个窗口正在体检这本书，请等它结束' : undefined}
                   onClick={() => setInspectConfirm(true)}
                 >全书体检</button>
+                {inspectHistory && (
+                  <button
+                    className={s.btnSm}
+                    disabled={inspectBusy}
+                    title={`上次体检：${fmtTime(inspectHistory.ts)} · ${inspectHistory.inspected}/${inspectHistory.total} 章 · ${inspectHistory.issueCount} 个问题`}
+                    onClick={() => { setInspectFilter('all'); setInspectReport(inspectHistory) }}
+                  >上次报告</button>
+                )}
                 <button
                   className={s.btn}
                   disabled={gen != null || bookBusy || inspectBusy}
@@ -1038,27 +1463,79 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                   </div>
                 </div>
               ))}
+              {inspectAway && (
+                <div className={s.runBox}>
+                  <div className={s.row}>
+                    <span className={s.genDot} />
+                    <span className={`${s.grow} ${s.ellipsis}`}>
+                      另一个窗口正在体检这本书{inspectAway.currentNo != null ? `：正在第 ${inspectAway.currentNo} 章` : '…'}
+                    </span>
+                    {typeof inspectAway.total === 'number' && inspectAway.total > 0 && (
+                      <span className={s.tiny}>{Math.min(100, Math.round(((inspectAway.inspected ?? 0) / inspectAway.total) * 100))}%</span>
+                    )}
+                  </div>
+                  {typeof inspectAway.total === 'number' && inspectAway.total > 0 && (
+                    <div className={s.bar}>
+                      <div className={s.barFill} style={{ width: `${Math.min(100, ((inspectAway.inspected ?? 0) / inspectAway.total) * 100)}%` }} />
+                    </div>
+                  )}
+                  <div className={s.tiny}>
+                    已检 {inspectAway.inspected ?? 0}/{inspectAway.total ?? 0} 章 · 问题 {inspectAway.issues ?? 0} 个
+                    {(inspectAway.failed ?? 0) > 0 ? ` · 失败 ${inspectAway.failed} 章` : ''}
+                    {' · '}为避免重复扣额度，本窗口不再重复开跑；结束后报告会自动刷新。
+                  </div>
+                </div>
+              )}
               {inspectRun && (inspectRun.phase === 'run' ? (
                 <div className={s.runBox}>
                   <div className={s.row}>
                     <span className={s.genDot} />
                     <span className={`${s.grow} ${s.ellipsis}`}>{inspectRun.message}</span>
+                    {inspectRun.total > 0 && (
+                      <span className={s.tiny}>{Math.min(100, Math.round((inspectRun.inspected / inspectRun.total) * 100))}%</span>
+                    )}
                   </div>
                   {inspectRun.total > 0 && (
-                    <div className={s.tiny}>已检 {inspectRun.inspected}/{inspectRun.total} 章 · 发现 {inspectRun.issues} 个问题</div>
+                    <div className={s.bar}>
+                      <div className={s.barFill} style={{ width: `${Math.min(100, (inspectRun.inspected / inspectRun.total) * 100)}%` }} />
+                    </div>
                   )}
+                  <div className={s.tiny}>
+                    已检 {inspectRun.inspected}/{inspectRun.total} 章
+                    {inspectRun.currentNo != null ? ` · 正在第 ${inspectRun.currentNo} 章（${inspectRun.currentIndex}/${inspectRun.total}）` : ''}
+                    {' · '}问题 {inspectRun.issues} 个
+                    {inspectRun.failed > 0 ? ` · 失败 ${inspectRun.failed} 章` : ''}
+                    {` · 已用 ${fmtDur(inspectElapsed)}`}
+                  </div>
+                  {skippedText(inspectRun.skipped) !== '' && (
+                    <div className={s.tiny}>
+                      全书 {inspectRun.bookChapters} 章，本次只检已定稿且有正文的章；未检：{skippedText(inspectRun.skipped)}
+                    </div>
+                  )}
+                  {inspectRun.warns.map((w, i) => (
+                    <div key={i} className={`${s.tiny} ${s.warnText}`}>⚠ {w}</div>
+                  ))}
                   <div className={s.row}>
                     <span className={s.spacer} />
+                    {inspectRun.report.length > 0 && (
+                      <button className={s.btnSm} onClick={() => { setInspectFilter('all'); setInspectReport(inspectReportOf(inspectRun)) }}>看已检报告</button>
+                    )}
                     <button className={s.btnSm} onClick={stopInspect}>停止</button>
                   </div>
                 </div>
               ) : (
                 <div className={s.runBox}>
                   <div className={/体检失败|连接中断/.test(inspectRun.message) ? s.errorText : undefined}>{inspectRun.message}</div>
+                  {skippedText(inspectRun.skipped) !== '' && (
+                    <div className={s.tiny}>未检：{skippedText(inspectRun.skipped)}（只检已定稿且有正文的章）</div>
+                  )}
+                  {inspectRun.warns.map((w, i) => (
+                    <div key={i} className={`${s.tiny} ${s.warnText}`}>⚠ {w}</div>
+                  ))}
                   <div className={s.row}>
                     <span className={s.spacer} />
                     {inspectRun.report.length > 0 && (
-                      <button className={s.btnSm} onClick={() => setInspectReport(inspectRun.report)}>查看报告</button>
+                      <button className={s.btnSm} onClick={() => { setInspectFilter('all'); setInspectReport(inspectReportOf(inspectRun)) }}>查看报告</button>
                     )}
                     <button className={s.btnSm} onClick={() => setInspectRun(null)}>知道了</button>
                   </div>
@@ -1070,6 +1547,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                 )}
                 {book.outline.beats.map(b => {
                   const meta = chapterMetaOf(b.no)
+                  const mark = inspectMarks.get(b.no)
                   return (
                     <button
                       key={b.no}
@@ -1077,10 +1555,21 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                       onClick={() => openChapter(b.no)}
                     >
                       <span className={s.chNo}>{b.no}</span>
-                      <span className={`${s.grow} ${s.ellipsis}`}>
-                        {b.title}
-                        {b.isClimax && <span className={`${s.tag} ${s.tagClimax}`}>高潮</span>}
-                        {b.isCool && !b.isClimax && <span className={`${s.tag} ${s.tagCool}`}>爽点</span>}
+                      {/* 标题行：标题 + 体检角标必须在同一 flex 行里，
+                          否则行是 column 布局，角标会被拉成通栏红条。 */}
+                      <span className={s.row} style={{ minWidth: 0 }}>
+                        <span className={`${s.grow} ${s.ellipsis}`}>
+                          {b.title}
+                          {b.isClimax && <span className={`${s.tag} ${s.tagClimax}`}>高潮</span>}
+                          {b.isCool && !b.isClimax && <span className={`${s.tag} ${s.tagCool}`}>爽点</span>}
+                        </span>
+                        {mark && (mark.high > 0 ? (
+                          <span className={`${s.healthDot} ${s.healthHigh}`} title={`体检：${mark.high} 个严重问题`}>{mark.high}</span>
+                        ) : mark.mid > 0 ? (
+                          <span className={`${s.healthDot} ${s.healthMid}`} title={`体检：${mark.mid} 个疑似问题`}>{mark.mid}</span>
+                        ) : mark.failed ? (
+                          <span className={`${s.healthDot} ${s.healthFail}`} title="体检：审查失败，需重检">!</span>
+                        ) : null)}
                       </span>
                       <span className={`${s.tag} ${statusTagCls(b.status)}`}>{BEAT_STATUS_LABEL[b.status]}</span>
                       {meta && meta.publishState !== 'local' && (
@@ -1629,7 +2118,51 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
           message={(
             <div className={s.col}>
               <div>对已定稿章节逐章做跨章一致性快检：人设冲突、时间线、情节矛盾、伏笔回收与文风漂移，只报告问题，不改动正文。</div>
-              <div className={s.tiny}>每章调用一次审稿模型，章数多时耗时较长，可随时停止；体检为只读操作，不影响正文、设定与记忆。</div>
+              <div className={s.row}>
+                <span className={s.tiny}>体检范围</span>
+                <span className={s.tiny}>第</span>
+                <input
+                  className={`${s.input} ${s.numInput}`}
+                  type="number"
+                  aria-label="体检起始章"
+                  min={1}
+                  max={Math.max(maxBeatNo, 1)}
+                  value={inspectFrom}
+                  onChange={e => {
+                    const n = Math.floor(Number(e.target.value))
+                    const v = Number.isFinite(n) ? Math.min(Math.max(n, 1), Math.max(maxBeatNo, 1)) : 1
+                    setInspectFrom(v)
+                    if (inspectTo > 0 && inspectTo < v) setInspectTo(v)
+                  }}
+                />
+                <span className={s.tiny}>–</span>
+                <input
+                  className={`${s.input} ${s.numInput}`}
+                  type="number"
+                  aria-label="体检结束章"
+                  min={inspectFrom}
+                  max={Math.max(maxBeatNo, 1)}
+                  placeholder="全书"
+                  value={inspectTo > 0 ? String(inspectTo) : ''}
+                  onChange={e => {
+                    const raw = e.target.value.trim()
+                    if (raw === '') { setInspectTo(0); return }
+                    const n = Math.floor(Number(raw))
+                    if (!Number.isFinite(n)) return
+                    setInspectTo(Math.min(Math.max(n, inspectFrom), Math.max(maxBeatNo, 1)))
+                  }}
+                />
+                <span className={s.tiny}>章</span>
+                {(inspectFrom !== 1 || inspectTo !== 0) && (
+                  <button className={s.btnSm} onClick={() => { setInspectFrom(1); setInspectTo(0) }}>全书</button>
+                )}
+              </div>
+              <div className={s.tiny}>
+                {maxBeatNo > 0 ? `全书共 ${maxBeatNo} 章；` : ''}结束章留空表示到最后一章。长书建议分段体检（每章约 10–30 秒），中断后已检部分会保留，可就着剩余区间接着查。
+              </div>
+              <div className={s.tiny}>只检「已定稿且有正文」的章；未定稿的章随时会重写，不在本次范围（报告里会列出未检数量与原因）。</div>
+              <div className={s.tiny}>每章调用一次审稿模型（超长章自动分段），失败自动重试一次。</div>
+              <div className={s.tiny}>报告只保存审查结果（不改正文/设定/记忆），每本书保留最近一次。</div>
             </div>
           )}
           confirmText="开始体检"
@@ -1683,46 +2216,155 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
         </Modal>
       )}
 
-      {inspectReport && (
-        <Modal
-          title="全书体检报告"
-          width={640}
-          onClose={() => setInspectReport(null)}
-          footer={(
+      {inspectReport && (() => {
+        const rep = inspectReport
+        const visible = rep.chapters.filter(c => {
+          if (inspectFilter === 'all') return !c.ok || c.issues.length > 0
+          if (inspectFilter === 'failed') return !c.ok
+          if (!c.ok) return false
+          return c.issues.some(it => it.severity === inspectFilter)
+        })
+        const issuesOf = (c: InspectChapterResult): InspectIssue[] => (
+          inspectFilter === 'all' || inspectFilter === 'failed'
+            ? c.issues
+            : c.issues.filter(it => it.severity === inspectFilter)
+        )
+        return (
+          <Modal
+            title="全书体检报告"
+            width={760}
+            onClose={() => { setInspectReport(null); setForesOpen(false) }}
+            footer={(
+              <div className={s.row}>
+                <span className={s.tiny}>体检只读：报告不写正文，可据此逐章修改</span>
+                <span className={s.spacer} />
+                <button className={s.btn} disabled={inspectBusy} onClick={() => { setInspectReport(null); setInspectConfirm(true) }}>重新体检</button>
+                <button className={s.btnPrimary} onClick={() => { setInspectReport(null); setForesOpen(false) }}>关闭</button>
+              </div>
+            )}
+          >
+            <div className={s.reportHead}>
+              <div className={s.row}>
+                <span className={rep.aborted ? s.reportBadgeWarn : s.reportBadgeOk}>
+                  {rep.aborted ? '已停止（部分结果已保存）' : '已完成'}
+                </span>
+                <span className={s.tiny}>{fmtTime(rep.ts)} · 耗时 {fmtDur(rep.elapsedMs)}</span>
+                <span className={s.spacer} />
+                <span className={s.tiny}>已检 {rep.inspected}/{rep.total} 章 · 失败 {rep.failed} 章 · 问题 {rep.issueCount} 个</span>
+              </div>
+              <div className={s.tiny}>
+                范围：第 {rep.from > 0 && rep.to > 0 ? `${rep.from}–${rep.to}` : '已检章节'} 章 · 全书 {rep.bookChapters} 章
+                {skippedText(rep.skipped) !== '' ? ` · 未检 ${skippedText(rep.skipped)}（只检已定稿且有正文的章）` : ''}
+              </div>
+              {(rep.modelWarnings ?? []).length > 0 && (
+                <div className={`${s.tiny} ${s.warnText}`}>
+                  模型提示：{(rep.modelWarnings ?? []).join('；')}
+                </div>
+              )}
+              {rep.stale && (rep.stale.outlineChanged || rep.stale.changed.length > 0 || rep.stale.missing.length > 0) && (
+                <div className={`${s.tiny} ${s.warnText}`}>
+                  ⚠ 报告已过期：
+                  {[
+                    rep.stale.outlineChanged ? '大纲或定稿状态已变' : '',
+                    rep.stale.changed.length > 0 ? `第 ${fmtNoList(rep.stale.changed)} 章正文已改` : '',
+                    rep.stale.missing.length > 0 ? `第 ${fmtNoList(rep.stale.missing)} 章正文已删/清空` : '',
+                  ].filter(Boolean).join('；')}
+                  。旧结论可能已不成立，建议重新体检。
+                </div>
+              )}
+              {rep.trimmed && (
+                <div className={s.tiny}>
+                  报告过大已精简：{INSPECT_TRIM_LABEL[rep.trimmed]}
+                  {rep.droppedChapters ? `，${rep.droppedChapters} 章明细未保留` : ''}（上方统计仍为全量）
+                </div>
+              )}
+            </div>
+
+            {rep.staleForeshadows.length > 0 && (
+              <div className={s.runBox}>
+                {/* 逾期伏笔常常几十条，默认折叠：先给条数和前 3 条，别把有问题的章挤到屏幕外。 */}
+                <div className={s.row}>
+                  <span className={s.grow}>伏笔账提醒：{rep.staleForeshadows.length} 条伏笔已超过建议回收章号仍未回收</span>
+                  {rep.staleForeshadows.length > 3 && (
+                    <button className={s.btnSm} onClick={() => setForesOpen(v => !v)}>
+                      {foresOpen ? '收起' : `展开全部 ${rep.staleForeshadows.length} 条`}
+                    </button>
+                  )}
+                </div>
+                {(foresOpen ? rep.staleForeshadows : rep.staleForeshadows.slice(0, 3)).map((f, i) => (
+                  <div key={i} className={s.tiny}>· 第 {f.plantedAt} 章埋下：{f.desc}{f.suggestPayoffAt != null ? `（建议第 ${f.suggestPayoffAt} 章前后回收）` : ''}</div>
+                ))}
+                {!foresOpen && rep.staleForeshadows.length > 3 && (
+                  <div className={s.tiny}>…还有 {rep.staleForeshadows.length - 3} 条</div>
+                )}
+              </div>
+            )}
+
+            {rep.chapters.length > 0 && rep.chapters.every(c => c.ok && c.issues.length === 0) && (
+              <div className={s.hint}>
+                已检 {rep.chapters.length} 章，未发现问题。{rep.aborted ? '（本次中途停止，其余章未检）' : ''}
+              </div>
+            )}
+
             <div className={s.row}>
-              <span className={s.spacer} />
-              <button className={s.btnPrimary} onClick={() => setInspectReport(null)}>关闭</button>
-            </div>
-          )}
-        >
-          {staleFores.length > 0 && (
-            <div className={s.runBox}>
-              <div>伏笔账提醒：以下伏笔已超过建议回收章号仍未回收</div>
-              {staleFores.map((f, i) => (
-                <div key={i} className={s.tiny}>· 第 {f.plantedAt} 章埋下：{f.desc}{f.suggestPayoffAt != null ? `（建议第 ${f.suggestPayoffAt} 章前后回收）` : ''}</div>
+              {INSPECT_FILTERS.map(f => (
+                <button
+                  key={f.id}
+                  className={`${s.chip} ${inspectFilter === f.id ? s.chipActive : ''}`}
+                  onClick={() => setInspectFilter(f.id)}
+                >{f.label}{inspectCounts[f.id] > 0 ? ` ${inspectCounts[f.id]}` : ''}</button>
               ))}
+              <span className={s.spacer} />
+              <button className={s.btnSm} onClick={() => void copyInspectReport()}>复制 Markdown</button>
+              <button className={s.btnSm} onClick={() => void clearInspectReport()}>清除记录</button>
             </div>
-          )}
-          {inspectReport.length === 0 && staleFores.length === 0 ? (
-            <div className={s.hint}>未发现问题。</div>
-          ) : inspectReport.map(g => (
-            <div key={g.no} className={s.col}>
-              <div>第 {g.no} 章（{g.issues.length} 个问题）</div>
-              {g.issues.map((it, i) => (
-                <div key={i} className={s.row}>
-                  <span className={`${s.tag} ${it.severity === 'high' ? s.tagDanger : it.severity === 'mid' ? s.tagWarn : ''}`}>
-                    {INSPECT_SEVERITY_LABEL[it.severity]}·{INSPECT_TYPE_LABEL[it.type]}
-                  </span>
-                  <div className={s.grow}>
-                    <div>{it.message}</div>
-                    {it.evidence && <div className={s.tiny}>原文：「{it.evidence}」</div>}
+
+            <div className={s.reportScroll}>
+              {visible.length === 0 && (
+                <div className={s.hint}>
+                  {rep.chapters.length === 0
+                    ? reportEmptyText(rep)
+                    : inspectFilter === 'all' ? '未发现问题。' : '该筛选下没有问题。'}
+                </div>
+              )}
+              {visible.map(c => (
+                <div key={c.no} className={s.reportCard}>
+                  <div className={s.row}>
+                    <button className={s.linkBtn} title="在编辑器打开本章" onClick={() => jumpToChapter(c.no)}>第 {c.no} 章</button>
+                    <span className={s.tiny}>
+                      {c.words} 字 · {fmtDur(c.ms)}
+                      {c.segments > 1 ? ` · 分 ${c.segments} 段审查` : ''}
+                      {c.attempts > 0 ? ` · 重试 ${c.attempts} 次` : ''}
+                    </span>
+                    <span className={s.spacer} />
+                    {rep.stale?.changed.includes(c.no) && <span className={s.tag}>正文已改</span>}
+                    {rep.stale?.missing.includes(c.no) && <span className={`${s.tag} ${s.tagDanger}`}>正文已删</span>}
+                    {!c.ok
+                      ? <span className={`${s.tag} ${s.tagDanger}`}>审查失败</span>
+                      : <span className={s.tiny}>{c.issues.length} 个问题</span>}
                   </div>
+                  {!c.ok && (
+                    <div className={s.errorText}>
+                      {c.failureZh ?? '未知原因'}{c.failureAction ? `（${c.failureAction}）` : ''}
+                    </div>
+                  )}
+                  {issuesOf(c).map((it, i) => (
+                    <div key={i} className={s.issueRow}>
+                      <span className={`${s.tag} ${it.severity === 'high' ? s.tagDanger : it.severity === 'mid' ? s.tagWarn : ''}`}>
+                        {INSPECT_SEVERITY_LABEL[it.severity]}·{INSPECT_TYPE_LABEL[it.type]}
+                      </span>
+                      <div className={s.grow}>
+                        <div>{it.message}</div>
+                        {it.evidence && <div className={s.tiny}>原文：「{it.evidence}」</div>}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ))}
             </div>
-          ))}
-        </Modal>
-      )}
+          </Modal>
+        )
+      })()}
 
       {/* 续排/开新卷：生成中 */}
       {beatsRun && (

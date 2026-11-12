@@ -684,6 +684,11 @@ export interface InspectInput {
   recentSummaries: { no: number; summary: string }[]
   recentTimelines: { no: number; anchors: ReviewAnchor[] }[]
   openForeshadows: { desc: string; plantedAt: number; suggestPayoffAt?: number }[]
+  /**
+   * 长章分段信息（超长正文按段分别送审时给出）：
+   * `index` 从 1 起，`count` 为总段数。缺省 = 整章一次送审。
+   */
+  segment?: { index: number; count: number }
 }
 
 /** 体检 issue（type 中文标签由前端映射；LENGTH 仅程序侧产出）。 */
@@ -698,6 +703,10 @@ export interface InspectIssue {
 /** 全书体检 prompt：快检口径——宁缺毋滥，只报有依据的跨章矛盾，不报文风细节与剧情建议。 */
 export function buildInspectPrompts(input: InspectInput): string {
   const parts: string[] = []
+  const seg = input.segment
+  const segNote = seg && seg.count > 1
+    ? `\n注意：本章正文较长，本次只送审第 ${seg.index}/${seg.count} 段（段间有重叠）；只报本段内有原文依据的问题，不要臆测未送审部分。`
+    : ''
   parts.push([
     `你是连载小说《${input.bookName}》的连续性审校，对给定章节做跨章一致性快检，输出 JSON（无问题输出 {"issues":[]}），不要输出任何其他文字。`,
     '',
@@ -713,7 +722,8 @@ export function buildInspectPrompts(input: InspectInput): string {
     '硬规则：每条 issue 必须带 evidence（从本章正文逐字摘录 ≤60 字），message 说清与哪一章或哪条设定矛盾；给不出依据就不要报。',
     'JSON 结构：',
     '{"issues":[{"severity":"high|mid|low","type":"CHARACTER|TIMELINE|CONTINUITY|FORESHADOW|STYLE","message":"问题描述（指明矛盾对象）","evidence":"原文逐字摘录≤60字"}]}',
-  ].join('\n'))
+    segNote,
+  ].filter(line => line !== '').join('\n'))
   if (input.settings.length > 0) {
     parts.push('\n【设定集】')
     for (const s of input.settings.slice(0, 12)) {
@@ -745,10 +755,16 @@ export function buildInspectPrompts(input: InspectInput): string {
 const INSPECT_SEVERITIES = ['high', 'mid', 'low'] as const
 const INSPECT_TYPES = ['CONTINUITY', 'TIMELINE', 'CHARACTER', 'FORESHADOW', 'STYLE'] as const
 
-/** 解析体检结果（fail-open：结构异常按无问题处理，不阻塞批量体检）。 */
-export function parseInspectResult(text: string): InspectIssue[] {
+/** 体检解析结果：`parsed=false` 表示模型没给出可解析的 JSON（≠ 没问题）。 */
+export interface InspectParseResult {
+  issues: InspectIssue[]
+  parsed: boolean
+}
+
+/** 解析体检结果（不再静默吞错：结构异常由调用方按「审查失败」处理，可重试）。 */
+export function parseInspectResult(text: string): InspectParseResult {
   const raw = parseJsonLoose<Record<string, unknown>>(text)
-  if (!raw || !Array.isArray(raw['issues'])) return []
+  if (!raw || !Array.isArray(raw['issues'])) return { issues: [], parsed: false }
   const out: InspectIssue[] = []
   for (const it of raw['issues']) {
     const rec = it as Record<string, unknown>
@@ -764,7 +780,7 @@ export function parseInspectResult(text: string): InspectIssue[] {
       evidence: typeof rec['evidence'] === 'string' && rec['evidence'].trim() ? rec['evidence'].slice(0, 60) : undefined,
     })
   }
-  return out
+  return { issues: out, parsed: true }
 }
 
 // ------------------------------------------------------------------

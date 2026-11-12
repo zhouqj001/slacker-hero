@@ -38,10 +38,27 @@ import {
   resolveLlmError,
   stripHookMark,
   type BeatsProposal,
+  type InspectIssue,
   type LlmErrorInfo,
   type WizardProposal,
 } from './llm.ts'
 import { GRADE_POLICIES, GRADE_RANK, analyzeChapter, countWords, goldenRuleFor, type QualityGrade, type QualityIssue } from './quality.ts'
+import {
+  INSPECT_REPORT_KEY,
+  INSPECT_RETRY,
+  INSPECT_SEGMENT_CHARS,
+  compactInspectReport,
+  hashText,
+  inspectStaleness,
+  limitInspectReport,
+  mergeInspectIssues,
+  outlineSignature,
+  splitInspectSegments,
+  type InspectChapterRec,
+  type InspectReportRec,
+  type InspectSkipped,
+  type InspectStaleInfo,
+} from './inspect.ts'
 import { buildChapterContext, buildReviewContext, type ContextBeat, type ContextForeshadow, type ContextSetting } from './context.ts'
 import { archetypeSummaries, resolveArchetype } from './style.ts'
 import { checkQuota, findLatestLog, findSuccessLog, idempotencyKey, quotaUsage } from './quota.ts'
@@ -169,6 +186,25 @@ function resolveModelRef(task: LlmTask, domain: WriterDomain, config: WriterConf
 
 function modelLabel(ref: ModelRef | undefined): string | undefined {
   return ref ? `${ref.provider}/${ref.model}` : undefined
+}
+
+/** host 的模型目录服务（可选依赖）。 */
+interface LlmCatalogService {
+  listProviders?(): { id: string; name?: string }[]
+  listModels?(provider: string): Promise<{ id: string; name?: string }[]>
+}
+
+/**
+ * 取 ctx.llm。插件 inject 未声明 llm，host 代理取属性会直接抛错，
+ * 整个路由随之 500（模型设置页因此打不开），所以必须兜住。
+ */
+function llmServiceOf(ctx: unknown): LlmCatalogService | undefined {
+  try {
+    const svc = (ctx as { llm?: LlmCatalogService }).llm
+    return svc ?? undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -311,7 +347,11 @@ async function runSessionSse(
   return { text, failure, sessionId, baseline: base + (accepted ? 1 : 0), model }
 }
 
-/** 聚合版（JSON 路由用）：不转发 text 帧，直接要全文。 */
+/**
+ * 聚合版（JSON 路由用）：不转发 text 帧，直接要全文。
+ * onFrame 可旁路接收控制帧（目前用于把 model/warn 透给批量体检的进度流，
+ * 否则「审稿模型配错→静默回退默认模型」在体检里完全看不见）。
+ */
 async function askSession(
   ctrl: WriterSessionController,
   opts: {
@@ -323,8 +363,9 @@ async function askSession(
     task?: LlmTask
     selection?: ModelRef
   },
+  onFrame?: (data: object) => void,
 ): Promise<{ text: string; failure?: LlmErrorInfo; sessionId: string | null; baseline: number; model?: string }> {
-  return runSessionSse(ctrl, () => {}, opts)
+  return runSessionSse(ctrl, onFrame ?? (() => {}), opts)
 }
 
 // ------------------------------------------------------------------
@@ -1143,6 +1184,108 @@ async function compressMemory(opts: {
     err: merged ? undefined : (result.failure?.code ?? 'MALFORMED_RESPONSE'),
   })
   return { ok: !!merged, throughNo: latestNo }
+}
+
+// ------------------------------------------------------------------
+// 全书体检：报告读写（纯逻辑在 inspect.ts：分段/去重/结构）
+// ------------------------------------------------------------------
+
+/** 读最近一次体检报告（结构不符按无报告处理，不阻塞页面）。 */
+function readInspectReport(domain: WriterDomain, bookId: string): InspectReportRec | null {
+  const raw = (domain.global.get() as Record<string, unknown>)[INSPECT_REPORT_KEY + bookId]
+  if (!raw || typeof raw !== 'object') return null
+  const rec = raw as Partial<InspectReportRec>
+  if (rec.bookId !== bookId || typeof rec.ts !== 'number' || !Array.isArray(rec.chapters)) return null
+  return rec as InspectReportRec
+}
+
+/**
+ * global KV 的「读-改-写」串行队列。
+ *
+ * domain.global.set 内部只保证单次写排队，但调用方是 `get() → 展开 → set()`：
+ * 读和写之间隔着一次 await，两个并发写（例如两本书同时体检结束、体检落库撞上改模型配置）
+ * 会各自基于同一份旧快照构造新对象，后写的把先写的键整个抹掉。
+ * 这里把整段读改写串起来，并在写之前重读最新值。
+ */
+let globalWriteChain: Promise<void> = Promise.resolve()
+function mutateGlobal(
+  domain: WriterDomain,
+  fn: (cur: Record<string, unknown>) => Record<string, unknown>,
+): Promise<void> {
+  const task = globalWriteChain.then(async () => {
+    const raw = domain.global.get()
+    const cur = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {}
+    await domain.global.set(fn({ ...cur }))
+  })
+  // 单次失败不能卡住后续写入；错误仍由调用方的 task 抛出/捕获。
+  globalWriteChain = task.catch(() => { /* 已在 task 上抛出 */ })
+  return task
+}
+
+/** 写回最近一次体检报告（覆盖式：只保留最近一次）。落库前统一做体积兜底。 */
+function saveInspectReport(domain: WriterDomain, rec: InspectReportRec): Promise<void> {
+  const value = limitInspectReport(compactInspectReport(rec))
+  return mutateGlobal(domain, cur => ({ ...cur, [INSPECT_REPORT_KEY + rec.bookId]: value }))
+}
+
+/**
+ * 进行中的体检（进程内状态，不落库）。
+ * 作用：① 同一本书同时只允许一个体检——否则两个窗口会各烧一遍额度，
+ * 后结束的那次还会覆盖前一次的报告；② 让后打开的窗口能查到「别处正在体检」并跟随进度。
+ */
+interface InspectRuntime {
+  bookId: string
+  startedAt: number
+  total: number
+  inspected: number
+  failed: number
+  issues: number
+  currentNo: number | null
+  /** 服务端主动中止（清除记录 / 关闭书页）时置位，循环据此退出。 */
+  stopped: boolean
+  /** 中止后不落库（用户正在清除记录，别把刚删的报告又写回来）。 */
+  discard: boolean
+  /** 立即中止（含正在进行的 LLM 调用）；mode='discard' 时同时标记不要落库。 */
+  stop: (mode?: 'discard') => void
+}
+
+const inspectRuntimes = new Map<string, InspectRuntime>()
+
+/** 单帧 SSE（BUSY 等立即失败场景：不建长连接，前端拿到 error 帧即结束）。 */
+function sseSingleFrame(frame: object): Response {
+  const enc = new TextEncoder()
+  return sseResponse(new ReadableStream({
+    start(controller) {
+      controller.enqueue(enc.encode(sseEvent(frame)))
+      controller.close()
+    },
+  }))
+}
+
+/**
+ * 读报告并计算「是否已过期」：正文改过 / 被删 / 大纲变了都要在界面上说清楚，
+ * 否则用户会拿旧报告当结论去改新正文。stale 只挂在返回对象上，不写回 KV。
+ */
+function readInspectReportWithStale(
+  domain: WriterDomain,
+  book: BookRec,
+): (InspectReportRec & { stale?: InspectStaleInfo }) | null {
+  const rec = readInspectReport(domain, book.id)
+  if (!rec) return null
+  const hashes = new Map<number, string>()
+  const nos = new Set<number>(rec.chapters.map(c => c.no))
+  for (const h of rec.chapterHashes ?? []) nos.add(h.no)
+  for (const no of nos) {
+    const ch = getChapter(domain, book.id, no)
+    if (ch && ch.content.trim() !== '') hashes.set(no, hashText(ch.content))
+  }
+  const maxNo = book.outline.beats.reduce((m, b) => Math.max(m, b.no), 0)
+  const finalized = book.outline.beats.filter(b => b.status === 'finalized').length
+  const stale = inspectStaleness(rec, {
+    outlineSig: outlineSignature({ bookChapters: maxNo, finalized, chapterWords: book.chapterWords }),
+    hashes,
+  })
+  return { ...rec, stale }
 }
 
 // ------------------------------------------------------------------
@@ -2282,24 +2425,47 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
       })
     }),
 
-    // ---------------- 全书体检（跨章一致性快检，只读） ----------------
+    // ---------------- 全书体检（跨章一致性快检） ----------------
 
     // 逐章快检「与前文/设定的矛盾」（人设/时间线/情节/伏笔/文风漂移）+ 程序侧免费检查
-    // （字数明显偏短），SSE 进度。只读不写库，断线即弃（重跑只耗额度）；LLM 上下文：
-    // 设定面 + 近 3 章摘要/时间锚 + 未回收伏笔账。
+    // （字数明显偏短），SSE 进度。报告落 global KV（只存报告，不动正文/设定/记忆），
+    // 中止也保存已检部分；LLM 上下文：设定面 + 近 3 章摘要/时间锚 + 未回收伏笔账。
     route('/api/writer/inspect/book', ['POST'], async (request) => {
       const body = await readJson<{ bookId?: string; from?: number; to?: number }>(request) ?? {}
       const book = getBook(domain, body.bookId)
+      // 同一本书只允许一个体检：否则第二个窗口会重复烧额度，且后结束的会覆盖前一次报告。
+      const running = inspectRuntimes.get(book.id)
+      if (running) {
+        return sseSingleFrame({
+          type: 'error',
+          code: 'BUSY',
+          message: `这本书正在体检中（已检 ${running.inspected}/${running.total} 章${running.currentNo != null ? `，正在第 ${running.currentNo} 章` : ''}），请等它结束，或先点「停止」`,
+          running: {
+            startedAt: running.startedAt,
+            total: running.total,
+            inspected: running.inspected,
+            failed: running.failed,
+            issues: running.issues,
+            currentNo: running.currentNo,
+          },
+        })
+      }
       const maxNo = book.outline.beats.reduce((m, b) => Math.max(m, b.no), 0)
+      const finalized = book.outline.beats.filter(b => b.status === 'finalized').length
+      const outlineSig = outlineSignature({ bookChapters: maxNo, finalized, chapterWords: book.chapterWords })
       const from = Math.min(Math.max(Math.floor(body.from ?? 1), 1), Math.max(maxNo, 1))
       const to = Math.min(Math.max(Math.floor(body.to ?? maxNo), from), Math.max(maxNo, 1))
-      // 待检章：已定稿且有正文（drafted 章还没定稿，随时可能重写，不检）
+      // 待检章：已定稿且有正文（drafted 章还没定稿，随时可能重写，不检）。
+      // 跳过原因分桶统计——前端要能说清「全书多少章、为什么只查了这些」。
       const nos: number[] = []
+      const skipped: InspectSkipped = { notFinal: 0, empty: 0, noBeat: 0 }
       for (let n = from; n <= to; n++) {
         const beat = book.outline.beats.find(b => b.no === n)
-        if (beat?.status !== 'finalized') continue
+        if (!beat) { skipped.noBeat++; continue }
+        if (beat.status !== 'finalized') { skipped.notFinal++; continue }
         const ch = getChapter(domain, book.id, n)
-        if (ch && ch.content.trim() !== '') nos.push(n)
+        if (!ch || ch.content.trim() === '') { skipped.empty++; continue }
+        nos.push(n)
       }
       // 未回收伏笔账（一次取，逐章注入；逾期未回收的汇总在 done 帧单独给前端展示）
       const openFores = [...domain.table('foreshadow').entries()]
@@ -2316,68 +2482,300 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
             try { controller.enqueue(enc.encode(sseEvent(data))) } catch { /* 流已断 */ }
           }
           const ping = setInterval(() => send({ type: 'ping', ts: Date.now() }), 15000)
+          const startedAt = Date.now()
+          const results: InspectChapterRec[] = []
+          let issueTotal = 0
+          let inspected = 0
+          /** 客户端主动停止 / 服务端要求中止 → 报告标 aborted，已检部分照常落库。 */
+          let aborted = false
+          let report: InspectReportRec | null = null
+
+          // 本地的中止信号：既跟随客户端断连，也能被服务端（清除记录）主动触发，
+          // 这样正在跑的 LLM 调用会立刻中断，而不是等它跑完再丢弃。
+          const ctrl = new AbortController()
+          const onClientAbort = (): void => ctrl.abort()
+          request.signal.addEventListener('abort', onClientAbort)
+          const runtime: InspectRuntime = {
+            bookId: book.id,
+            startedAt,
+            total: nos.length,
+            inspected: 0,
+            failed: 0,
+            issues: 0,
+            currentNo: null,
+            stopped: false,
+            discard: false,
+            stop: mode => {
+              runtime.stopped = true
+              if (mode === 'discard') runtime.discard = true
+              ctrl.abort()
+            },
+          }
+          inspectRuntimes.set(book.id, runtime)
+          /** 任何一方要求停：客户端断连 / 服务端停止。 */
+          const canceled = (): boolean => ctrl.signal.aborted
+
+          const buildReport = (): InspectReportRec => ({
+            bookId: book.id,
+            ts: startedAt,
+            from,
+            to,
+            bookChapters: maxNo,
+            total: nos.length,
+            inspected,
+            failed: results.filter(c => !c.ok).length,
+            issueCount: issueTotal,
+            aborted,
+            elapsedMs: Date.now() - startedAt,
+            skipped,
+            outlineSig,
+            // 全量指纹：让「原本没问题、后来被改」的章也能被判定为过期
+            chapterHashes: results.filter(c => c.contentHash).map(c => ({ no: c.no, h: c.contentHash as string })),
+            modelWarnings: [...new Set(results.flatMap(c => c.warns ?? []))],
+            chapters: results,
+            staleForeshadows: staleFores.map(f => ({ desc: f.desc, plantedAt: f.plantedAt, suggestPayoffAt: f.suggestPayoffAt })),
+          })
+
+          /**
+           * 单段送审。parsed=false 表示「没拿到可解析的 JSON」，调用方按失败处理并重试，
+           * 不再把模型异常静默当成「本章没问题」。
+           */
+          const askSegment = async (
+            no: number,
+            ch: ChapterRec,
+            reviewCtx: ReturnType<typeof buildReviewContext>,
+            recentSummaries: { no: number; summary: string }[],
+            recentTimelines: { no: number; anchors: NonNullable<ChapterRec['timeline']> }[],
+            segText: string,
+            segIndex: number,
+            segCount: number,
+          ): Promise<{ issues: InspectIssue[]; parsed: boolean; failure?: LlmErrorInfo; model?: string; warns: string[] }> => {
+            /** 收 host 侧的控制帧：模型切换失败等提示要跟着本章结果一起回前端。 */
+            const warns: string[] = []
+            const result = await askSession(sessionCtrl(), {
+              title: segCount > 1 ? `体检：第${no}章（${segIndex + 1}/${segCount}段）` : `体检：第${no}章`,
+              prompt: buildInspectPrompts({
+                bookName: book.name,
+                chapterNo: no,
+                chapterTitle: ch.title,
+                content: segText,
+                settings: reviewCtx.settings.map(s => ({ kind: s.kind, name: s.name, summary: s.summary, knownBy: s.knownBy })),
+                recentSummaries,
+                recentTimelines,
+                openForeshadows: openFores.map(f => ({ desc: f.desc, plantedAt: f.plantedAt, suggestPayoffAt: f.suggestPayoffAt })),
+                segment: segCount > 1 ? { index: segIndex + 1, count: segCount } : undefined,
+              }),
+              signal: ctrl.signal,
+              task: 'review',
+              selection: resolveModelRef('review', domain, config),
+            }, frame => {
+              const rec = frame as Record<string, unknown>
+              if (rec['type'] === 'model/warn' && typeof rec['message'] === 'string') warns.push(rec['message'])
+            })
+            if (result.failure) return { issues: [], parsed: false, failure: result.failure, model: result.model, warns }
+            const parsed = parseInspectResult(result.text)
+            return { issues: parsed.issues, parsed: parsed.parsed, model: result.model, warns }
+          }
+
           try {
-            send({ type: 'plan', total: nos.length, from, to, staleCount: staleFores.length })
-            let issueTotal = 0
-            let inspected = 0
-            for (const no of nos) {
-              if (request.signal.aborted) break
-              send({ type: 'chapter/start', no, index: inspected + 1 })
+            send({
+              type: 'plan',
+              total: nos.length,
+              from,
+              to,
+              bookChapters: maxNo,
+              skipped,
+              staleCount: staleFores.length,
+              segmentChars: INSPECT_SEGMENT_CHARS,
+            })
+
+            for (let i = 0; i < nos.length; i++) {
+              const no = nos[i]
+              if (canceled()) { aborted = true; break }
               const ch = getChapter(domain, book.id, no)
-              if (!ch) continue
+              // 体检过程中章节被删/正文被清空：不能让计数悄悄少一章，显式记成失败章。
+              if (!ch || ch.content.trim() === '') {
+                const gone: InspectChapterRec = {
+                  no,
+                  ok: false,
+                  failureCode: 'CHAPTER_GONE',
+                  failureZh: '体检过程中该章正文被删除或清空',
+                  failureAction: '确认章节内容仍在后重新体检本章',
+                  ms: 0,
+                  words: 0,
+                  segments: 0,
+                  attempts: 0,
+                  issues: [],
+                }
+                results.push(gone)
+                inspected++
+                runtime.inspected = inspected
+                runtime.failed = results.filter(c => !c.ok).length
+                void writeLog(domain, { bookId: book.id, no, stage: 'review', ok: false, ms: 0, issueCount: 0, err: 'CHAPTER_GONE' }).catch(() => {})
+                send({ type: 'chapter/done', ...gone, index: i + 1, total: nos.length, issueCount: 0, issueTotal })
+                continue
+              }
+              const segs = splitInspectSegments(ch.content)
+              const words = ch.content.replace(/\s/g, '').length
+              runtime.currentNo = no
+              send({ type: 'chapter/start', no, index: i + 1, total: nos.length, words, segments: segs.length })
+
               const recentTimelines: { no: number; anchors: NonNullable<ChapterRec['timeline']> }[] = []
               const recentSummaries: { no: number; summary: string }[] = []
-              for (let i = no - 1; i >= Math.max(1, no - 3); i--) {
-                const prev = getChapter(domain, book.id, i)
+              for (let j = no - 1; j >= Math.max(1, no - 3); j--) {
+                const prev = getChapter(domain, book.id, j)
                 if (!prev) continue
-                if (prev.timeline && prev.timeline.length > 0) recentTimelines.push({ no: i, anchors: prev.timeline })
-                if (prev.summary && prev.summary.trim() !== '') recentSummaries.push({ no: i, summary: prev.summary })
+                if (prev.timeline && prev.timeline.length > 0) recentTimelines.push({ no: j, anchors: prev.timeline })
+                if (prev.summary && prev.summary.trim() !== '') recentSummaries.push({ no: j, summary: prev.summary })
               }
               const reviewCtx = buildReviewContext({ content: ch.content, settings: allSettings })
               const t0 = Date.now()
-              const result = await askSession(sessionCtrl(), {
-                title: `体检：第${no}章`,
-                prompt: buildInspectPrompts({
-                  bookName: book.name,
-                  chapterNo: no,
-                  chapterTitle: ch.title,
-                  content: ch.content,
-                  settings: reviewCtx.settings.map(s => ({ kind: s.kind, name: s.name, summary: s.summary, knownBy: s.knownBy })),
-                  recentSummaries,
-                  recentTimelines,
-                  openForeshadows: openFores.map(f => ({ desc: f.desc, plantedAt: f.plantedAt, suggestPayoffAt: f.suggestPayoffAt })),
-                }),
-                signal: request.signal,
-                task: 'review',
-                selection: resolveModelRef('review', domain, config),
-              })
-              const issues = result.failure ? [] : parseInspectResult(result.text)
-              // 程序侧免费检查：字数明显偏短（与批量成书的质量闸同口径）
-              const words = ch.content.replace(/\s/g, '').length
-              if (words < Math.max(200, Math.floor(book.chapterWords * 0.55))) {
-                issues.push({ severity: 'mid', type: 'LENGTH', message: `本章仅 ${words} 字，低于目标章字数（${book.chapterWords} 字）的 55%，疑似烂尾章` })
+              let issues: InspectIssue[] = []
+              let failure: LlmErrorInfo | undefined
+              let attempts = 0
+              let model: string | undefined
+              /** host 侧控制帧里的提示（如「审稿模型不可用，已回退默认」）。 */
+              const warns: string[] = []
+
+              // 整章审查（含长章分段）+ 失败重试：拿不到可解析结果就重来一次，仍失败则记 ok=false
+              for (;;) {
+                issues = []
+                failure = undefined
+                let parsedOk = true
+                for (let s = 0; s < segs.length; s++) {
+                  if (canceled()) { aborted = true; break }
+                  const r = await askSegment(no, ch, reviewCtx, recentSummaries, recentTimelines, segs[s], s, segs.length)
+                  model = r.model ?? model
+                  for (const w of r.warns) if (!warns.includes(w)) warns.push(w)
+                  if (r.failure) { failure = r.failure; break }
+                  if (!r.parsed) {
+                    failure = {
+                      code: 'BAD_OUTPUT',
+                      zh: '审稿模型输出无法解析（未返回 JSON）',
+                      action: '换用更强的审稿模型，或单独重检本章',
+                    }
+                    parsedOk = false
+                    break
+                  }
+                  issues.push(...r.issues)
+                }
+                if (canceled()) { aborted = true; break }
+                if (parsedOk && !failure) break
+                if (attempts >= INSPECT_RETRY) break
+                attempts++
+                send({ type: 'chapter/retry', no, attempt: attempts, reason: failure?.zh ?? '输出无法解析' })
               }
-              issueTotal += issues.length
+              if (aborted) break
+
+              const ok = failure == null
+              const merged = mergeInspectIssues(issues)
+              // 程序侧免费检查：字数明显偏短（与批量成书的质量闸同口径；失败章不加，避免误导）
+              if (ok && words < Math.max(200, Math.floor(book.chapterWords * 0.55))) {
+                merged.push({ severity: 'mid', type: 'LENGTH', message: `本章仅 ${words} 字，低于目标章字数（${book.chapterWords} 字）的 55%，疑似烂尾章` })
+              }
+              const rec: InspectChapterRec = {
+                no,
+                ok,
+                failureCode: failure?.code,
+                failureZh: failure?.zh,
+                failureAction: failure?.action,
+                ms: Date.now() - t0,
+                words,
+                segments: segs.length,
+                attempts,
+                warns: warns.length > 0 ? warns : undefined,
+                contentHash: hashText(ch.content),
+                issues: merged.slice(0, 30),
+              }
+              results.push(rec)
               inspected++
-              void writeLog(domain, { bookId: book.id, no, stage: 'review', ok: !result.failure, ms: Date.now() - t0, issueCount: issues.length, err: result.failure?.code, model: result.model ?? modelLabel(resolveModelRef('review', domain, config)) })
-              send({ type: 'chapter/done', no, issues })
+              issueTotal += rec.issues.length
+              runtime.inspected = inspected
+              runtime.issues = issueTotal
+              runtime.failed = results.filter(c => !c.ok).length
+              void writeLog(domain, {
+                bookId: book.id,
+                no,
+                stage: 'review',
+                ok,
+                ms: rec.ms,
+                issueCount: rec.issues.length,
+                err: rec.failureCode,
+                model: model ?? modelLabel(resolveModelRef('review', domain, config)),
+              }).catch(() => { /* 日志失败不影响体检结果 */ })
+              send({
+                type: 'chapter/done',
+                ...rec,
+                index: i + 1,
+                total: nos.length,
+                issueCount: rec.issues.length,
+                issueTotal,
+              })
             }
+
+            report = buildReport()
             send({
               type: 'done',
-              inspected,
-              issues: issueTotal,
-              staleForeshadows: staleFores.map(f => ({ desc: f.desc, plantedAt: f.plantedAt, suggestPayoffAt: f.suggestPayoffAt })),
+              ...report,
+              // 兼容旧前端字段名
+              issues: report.issueCount,
+              staleForeshadows: report.staleForeshadows,
             })
           } catch (err) {
             send({ type: 'error', code: 'SERVER', message: err instanceof Error ? err.message : String(err) })
           } finally {
             clearInterval(ping)
+            request.signal.removeEventListener('abort', onClientAbort)
+            if (inspectRuntimes.get(book.id) === runtime) inspectRuntimes.delete(book.id)
+            // 中止/异常也保存已检部分：下次打开能回看，不必整本重跑。
+            // 只存「有问题的章 + 失败章」——通过章不占 KV 空间（统计字段已够）；
+            // 用户点了「清除记录」则丢弃本次结果，避免刚删完又被写回来。
+            if (!runtime.discard) {
+              const finalReport = report ?? buildReport()
+              try {
+                await saveInspectReport(domain, finalReport)
+              } catch { /* 落库失败不影响本次会话 */ }
+            }
             closed = true
-            controller.close()
+            try { controller.close() } catch { /* 流已被客户端取消 */ }
           }
         },
       })
       return sseResponse(stream)
+    }),
+
+    // 进行中的体检状态：多窗口/重进页面时判断「别处是不是正在体检」，避免重复开跑。
+    route('/api/writer/inspect/status', ['GET'], async (request) => {
+      const book = getBook(domain, queryOf(request).get('bookId'))
+      const cur = inspectRuntimes.get(book.id)
+      return json({
+        ok: true,
+        data: cur
+          ? { running: true, startedAt: cur.startedAt, total: cur.total, inspected: cur.inspected, failed: cur.failed, issues: cur.issues, currentNo: cur.currentNo }
+          : { running: false },
+      })
+    }),
+
+    // 最近一次体检报告（跨会话回看：报告只存报告，不改正文/设定/记忆）。
+    // stale 为读时计算，不写回：正文改过/被删/大纲变了都要让界面能提示。
+    route('/api/writer/inspect/report', ['GET'], async (request) => {
+      const book = getBook(domain, queryOf(request).get('bookId'))
+      return json({ ok: true, data: readInspectReportWithStale(domain, book) })
+    }),
+
+    // 清空体检报告（前端「清除记录」；只删报告 KV，不动其他数据）。
+    // 若此时正在体检，先中止并标记不落库，否则清完会被 finally 又写回来。
+    route('/api/writer/inspect/report/clear', ['POST'], async (request) => {
+      const body = await readJson<{ bookId?: string }>(request) ?? {}
+      const book = getBook(domain, body.bookId)
+      const running = inspectRuntimes.get(book.id)
+      running?.stop('discard')
+      await mutateGlobal(domain, cur => {
+        const next = { ...cur }
+        delete next[INSPECT_REPORT_KEY + book.id]
+        return next
+      })
+      return json({ ok: true, stoppedRun: running != null })
     }),
 
     // ---------------- 支撑面：日志 / 导出 / 作者档案（二期 §11.6/§11.7）----------------
@@ -2397,12 +2795,9 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
 
     // 读/写模型分工：global KV writer:llmModels 覆盖插件 config；未配置 = 跟随默认。
     route('/api/writer/llm/config', ['GET', 'POST'], async (request) => {
-      const llmSvc = (ctx as unknown as {
-        llm?: {
-          listProviders?(): { id: string; name?: string }[]
-          listModels?(provider: string): Promise<{ id: string; name?: string }[]>
-        }
-      }).llm
+      // ctx.llm 未在 inject 里声明，直接取属性会被 host 的代理抛错（整个路由 500）。
+      // 模型目录只是「锦上添花」，取不到就退化为手填 provider/model。
+      const llmSvc = llmServiceOf(ctx)
       if (request.method === 'GET') {
         return json({
           ok: true,
@@ -2422,19 +2817,21 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
         if (!ref) return fail('INVALID_REQUEST', `${task} 需提供非空 provider/model`)
         store[task] = ref
       }
-      const cur = (domain.global.get() as Record<string, unknown>)[LLM_MODELS_KEY]
-      const base: Record<string, unknown> = cur && typeof cur === 'object' ? { ...cur as Record<string, unknown> } : {}
-      for (const task of ['write', 'review', 'utility'] as const) {
-        if (body[task] === null) delete base[task]
-        else if (store[task]) base[task] = store[task]
-      }
-      await domain.global.set({ ...(domain.global.get() as Record<string, unknown>), [LLM_MODELS_KEY]: base })
+      await mutateGlobal(domain, cur => {
+        const raw = cur[LLM_MODELS_KEY]
+        const base: Record<string, unknown> = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {}
+        for (const task of ['write', 'review', 'utility'] as const) {
+          if (body[task] === null) delete base[task]
+          else if (store[task]) base[task] = store[task]
+        }
+        return { ...cur, [LLM_MODELS_KEY]: base }
+      })
       return json({ ok: true, data: { current: modelConfigOf(domain, config) } })
     }),
 
     // 模型目录：ctx 未注入 llm 时返回 available:false，前端退化为手填 provider/model。
     route('/api/writer/llm/models', ['GET'], async (request) => {
-      const llmSvc = (ctx as unknown as { llm?: { listModels?(provider: string): Promise<{ id: string; name?: string }[]> } }).llm
+      const llmSvc = llmServiceOf(ctx)
       const provider = queryOf(request).get('provider') ?? ''
       if (!llmSvc?.listModels || !provider) return json({ ok: true, data: { available: false, models: [] } })
       try {
@@ -2512,7 +2909,7 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
       if (request.method === 'POST') {
         const body = await readJson<{ authorProfile?: string }>(request) ?? {}
         const text = typeof body.authorProfile === 'string' ? body.authorProfile : ''
-        await domain.global.set({ ...(domain.global.get() as Record<string, unknown>), [AUTHOR_PROFILE_KEY]: text })
+        await mutateGlobal(domain, cur => ({ ...cur, [AUTHOR_PROFILE_KEY]: text }))
         return json({ ok: true, data: { authorProfile: text } })
       }
       return json({ ok: true, data: { authorProfile: authorProfileOf(domain) } })

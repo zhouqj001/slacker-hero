@@ -194,6 +194,7 @@
 .muted { font-size: 12px; color: var(--w-text2); }
 .tiny { font-size: 11px; color: var(--w-text3); }
 .errorText { font-size: 12px; color: var(--w-danger); }
+.warnText { color: var(--w-warn, #b45309); }
 
 /* 顶部合规/说明提示条：左缘蓝色细条 */
 .hint {
@@ -594,7 +595,103 @@
   color: var(--w-text2);
 }
 
+/* ---------- 体检：进度条与报告 ---------- */
+
+.bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(35, 131, 226, 0.14);
+  overflow: hidden;
+}
+
+.barFill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--w-accent-bright), var(--w-accent));
+  transition: width 0.25s ease;
+}
+
+.reportHead {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--w-surface-2);
+  border: 1px solid var(--w-border);
+}
+
+.reportBadgeOk,
+.reportBadgeWarn {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+}
+
+.reportBadgeOk { color: var(--w-success); background: var(--w-success-soft); }
+.reportBadgeWarn { color: var(--w-warn); background: var(--w-warn-soft); }
+
+.reportScroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 52vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.reportCard {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 12px;
+  border: 1px solid var(--w-border);
+  border-radius: 9px;
+  background: var(--w-surface);
+}
+
+.linkBtn {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--w-accent);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.linkBtn:hover { text-decoration: underline; }
+
+.issueRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 0;
+  border-top: 1px dashed var(--w-border);
+}
+
+/* 章纲列表上的体检标记：有严重问题优先，其次疑似，最后审查失败 */
+.healthDot {
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.healthHigh { color: #ffffff; background: var(--w-danger); }
+.healthMid { color: var(--w-warn); background: var(--w-warn-soft); }
+.healthFail { color: var(--w-danger); background: var(--w-danger-soft); }
+
 .numInput { width: 64px; text-align: center; }
+
 .confirmTargetRow { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 
 /* 改写选中段：原文预览（限高滚动，长段落不撑爆弹窗） */
