@@ -597,6 +597,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       const mem = memSess.current
       const r = await apiPost<{
         pending: PendingRec[]
+        paidForeshadows?: { id: string; desc: string }[]
         fail?: { zh: string; action?: string }
         sessionId: string | null
         baseline: number
@@ -607,7 +608,11 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       if (r.fail) {
         showToast(`回写失败：${r.fail.zh}${r.fail.action ? `（${r.fail.action}）` : ''}；可稍后重试`, true)
       } else {
-        showToast(`第 ${selNo} 章定稿完成，产生 ${r.pending.length} 条待确认记忆，请到「记忆」页逐条确认`)
+        const paid = r.paidForeshadows?.length ?? 0
+        const tail = r.pending.length > 0
+          ? `${r.pending.length} 条记忆待确认，请到「记忆」页逐条确认`
+          : '无新增待确认记忆'
+        showToast(`第 ${selNo} 章定稿完成：摘要已更新${paid > 0 ? `，自动销账 ${paid} 条伏笔` : ''}；${tail}`)
         reloadDetail()
         reloadChapters()
       }
@@ -723,9 +728,10 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       return false
     }
     if (type === 'finalize/done') {
+      const paid = frameNum(frame, 'paid') ?? 0
       setBookRun(r => r ? {
         ...r,
-        message: `第 ${frameNum(frame, 'no')} 章已定稿，记忆自动入册 ${frameNum(frame, 'applied')}/${frameNum(frame, 'total')} 条`,
+        message: `第 ${frameNum(frame, 'no')} 章已定稿，摘要已更新${paid > 0 ? `，销账 ${paid} 条伏笔` : ''}，记忆自动入册 ${frameNum(frame, 'applied')}/${frameNum(frame, 'total')} 条`,
       } : r)
       reloadDetail()
       reloadChapters()
@@ -1840,7 +1846,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
             <div className={s.card}>
               <div className={s.row}>
                 <strong>伏笔账</strong>
-                <span className={s.tiny}>定稿回写确认的伏笔在此登记；生成后续章节时会自动提示需回收的伏笔。</span>
+                <span className={s.tiny}>定稿确认的伏笔在此登记；生成后续章节时会自动提示需回收的伏笔。每次定稿还会自动识别本章已兑现的伏笔并标记回收（重定稿会重新判定）。</span>
               </div>
               {d.foreshadows.length === 0 ? (
                 <div className={s.tiny}>暂无伏笔记录。</div>
@@ -2044,7 +2050,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
 
             <div className={s.row}>
               <strong>待确认记忆（{d.pending.length}）</strong>
-              <span className={s.tiny}>「定稿回写」提取的设定/伏笔/状态/摘要都在这里，逐条人工确认后才入册。</span>
+              <span className={s.tiny}>「定稿回写」提取的设定/伏笔/状态/知情/时间锚在这里，逐条人工确认后才入册。章节摘要不再需要确认——定稿时直接更新到该章（它只影响召回，不改设定）。</span>
             </div>
             {d.pending.length === 0 && <div className={s.tiny}>暂无待确认条目。</div>}
             {d.pending.map(p => (

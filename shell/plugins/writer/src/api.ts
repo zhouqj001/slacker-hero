@@ -63,6 +63,7 @@ import {
   type InspectStaleInfo,
 } from './inspect.ts'
 import { buildChapterContext, buildReviewContext, type ContextBeat, type ContextForeshadow, type ContextSetting } from './context.ts'
+import { pickOpenForeshadows } from './ledger.ts'
 import { archetypeSummaries, resolveArchetype } from './style.ts'
 import { checkQuota, findLatestLog, findSuccessLog, idempotencyKey, quotaUsage } from './quota.ts'
 import { browserPool } from './platforms/browser.ts'
@@ -944,9 +945,24 @@ async function generateChapterCore(opts: {
   return { status: 'ok', chapter: ch, quality: report, sessionId: result.sessionId, baseline: result.baseline }
 }
 
+/**
+ * 定稿 prompt 里「待回收伏笔清单」的条数上限。
+ * 清单是让模型按编号销账用的；不设上限时，一本 200+ 条未销账的书会把 prompt 撑到上万字，
+ * 反而稀释正文。超出部分本章不参与销账（下章清单会按优先级轮换到它们）。
+ */
+const FINALIZE_OPEN_FORESHADOWS_MAX = 40
+
 /** 单章定稿结果：ok = 提取成功并入 pending；fail = LLM 失败/解析失败（保留会话句柄可重试）。 */
 type FinalizeChapterOutcome =
-  | { status: 'ok'; items: PendingRec[]; extract: NonNullable<ReturnType<typeof parseFinalizeExtract>>; sessionId: string | null; baseline: number }
+  | {
+    status: 'ok'
+    items: PendingRec[]
+    extract: NonNullable<ReturnType<typeof parseFinalizeExtract>>
+    /** 本次自动销账（标记已回收）的伏笔。 */
+    paidForeshadows: { id: string; desc: string }[]
+    sessionId: string | null
+    baseline: number
+  }
   | { status: 'fail'; info: LlmErrorInfo; sessionId: string | null; baseline: number }
 
 /**
@@ -969,11 +985,24 @@ async function finalizeChapterCore(opts: {
   const ch = getChapter(domain, book.id, no)
   if (!ch || ch.content.trim() === '') throw Object.assign(new Error('本章还没有正文，无法定稿'), { code: 'CHAPTER_EMPTY' })
   const pendings = domain.table('pending')
+  const chaptersTable = domain.table('chapter')
+  const foreshadowTable = domain.table('foreshadow')
+  // 待回收伏笔清单：编号从 1 起（prompt 只认编号，避免模型自己编描述导致对不上）。
+  // 排序与截断的规则在 ledger.ts（纯函数、有单测），这里只负责取数与编号。
+  const openFores = pickOpenForeshadows(
+    [...foreshadowTable.entries()]
+      .filter(([, f]) => f.bookId === book.id && (f.paidAt == null || f.paidAt === no))
+      .map(([id, f]) => ({ ...f, id })),
+    no,
+    FINALIZE_OPEN_FORESHADOWS_MAX,
+  )
+  const foreshadowByNo = new Map(openFores.map((f, i) => [i + 1, f]))
   const prompt = buildFinalizePrompts({
     chapterNo: no,
     chapterTitle: ch.title,
     content: ch.content,
     knownSettings: settingsOf(domain, book.id).map(s => s.name),
+    openForeshadows: openFores.map((f, i) => ({ no: i + 1, desc: f.desc, plantedAt: f.plantedAt })),
   })
   const t0 = Date.now()
   const result = await askSession(ctrl, {
@@ -997,10 +1026,35 @@ async function finalizeChapterCore(opts: {
     if (p.bookId === book.id && p.chapterNo === no) await pendings.delete(pid)
   }
   const now = Date.now()
-  const items: PendingRec[] = []
+  // 摘要属衍生数据（不改变召回内容），定稿即落盘：否则「近 3 章摘要」这一层永远是空的。
+  // 待确认区只留设定/伏笔/知情/时间锚这类需要人判断的条目。
   if (extract.summary.trim()) {
-    items.push({ id: newId('pd'), bookId: book.id, chapterNo: no, kind: 'summary', payload: { text: extract.summary }, createdAt: now })
+    const latest = getChapter(domain, book.id, no)
+    if (latest) {
+      await chaptersTable.put(latest.id, { ...latest, summary: extract.summary, summaryStale: false, updatedAt: now })
+      // 压缩游标还没建立时，用「最新章摘要」兜底全局摘要（与人工确认时代的语义一致）；
+      // 一旦 memoryThroughChapter 有值，就由 compressMemory 独占写入，别让这里把压缩结果覆盖回去。
+      if (book.memoryThroughChapter == null) {
+        await domain.table('book').update(book.id, b => ({ ...b, memorySummary: extract.summary, updatedAt: now }))
+      }
+    }
   }
+  // 伏笔销账：先撤回本章旧的自动销账（正文可能已改），再应用本次判定。
+  // 只认清单内编号，越界一律丢弃——宁可少销，不可错销。
+  for (const [fid, f] of [...foreshadowTable.entries()]) {
+    if (f.bookId === book.id && f.paidAt === no) {
+      const { paidAt: _prevPaid, ...rest } = f
+      await foreshadowTable.put(fid, rest)
+    }
+  }
+  const paidForeshadows: { id: string; desc: string }[] = []
+  for (const n of extract.paidForeshadowNos) {
+    const hit = foreshadowByNo.get(n)
+    if (!hit) continue
+    await foreshadowTable.put(hit.id, { ...hit, paidAt: no })
+    paidForeshadows.push({ id: hit.id, desc: hit.desc })
+  }
+  const items: PendingRec[] = []
   for (const s of extract.characterStateChanges) {
     items.push({ id: newId('pd'), bookId: book.id, chapterNo: no, kind: 'state', payload: { name: s.name, state: s.state, quote: s.quote }, createdAt: now })
   }
@@ -1026,7 +1080,7 @@ async function finalizeChapterCore(opts: {
     status: b.status === 'finished' ? 'writing' : b.status,
     outline: { ...b.outline, beats: b.outline.beats.map(x => x.no === no ? { ...x, status: 'finalized' } : x) },
   }))
-  return { status: 'ok', items, extract, sessionId: result.sessionId, baseline: result.baseline }
+  return { status: 'ok', items, extract, paidForeshadows, sessionId: result.sessionId, baseline: result.baseline }
 }
 
 /** 单条待确认记忆入册（按 kind 落表；返回 skipped 原因，最后删除该条）。memory/confirm 路由与一键成书共用。 */
@@ -2157,7 +2211,7 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
                   } catch { /* 单条失败不阻塞成书 */ }
                 }
               }
-              send({ type: 'finalize/done', no, applied, total: fout.items.length })
+              send({ type: 'finalize/done', no, applied, total: fout.items.length, paid: fout.paidForeshadows.length })
               // 记忆滚动压缩（每累积 5 章一次；失败 fail-soft，不阻塞成书）
               if (autoMemory && !request.signal.aborted) {
                 try {
@@ -2245,7 +2299,7 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
       }
       return json({
         ok: true,
-        data: { pending: out.items, extract: out.extract, sessionId: out.sessionId, baseline: out.baseline },
+        data: { pending: out.items, extract: out.extract, paidForeshadows: out.paidForeshadows, sessionId: out.sessionId, baseline: out.baseline },
       })
     }),
 

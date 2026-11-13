@@ -793,15 +793,22 @@ export interface FinalizeInput {
   content: string
   /** 现有设定条目名列表（避免重复建条目）。 */
   knownSettings: string[]
+  /**
+   * 仍未回收的伏笔清单（按编号传入 prompt）。
+   * 让模型从**已有编号**里挑本章真正兑现的，而不是自己编描述——编号匹配不会错位。
+   */
+  openForeshadows?: { no: number; desc: string; plantedAt: number }[]
 }
 
-/** 定稿回写 prompt：提取本章摘要/人物状态变化/新设定/新伏笔/知情更新/时间锚，全部带原文出处。 */
+/** 定稿回写 prompt：提取本章摘要/人物状态变化/新设定/新伏笔/知情更新/时间锚/已回收伏笔，全部带原文出处。 */
 export function buildFinalizePrompts(input: FinalizeInput): string {
-  return [
+  const openFores = input.openForeshadows ?? []
+  const lines = [
     '你是小说连载的记忆管理员。阅读本章正文，提取结构化记忆。严格按 JSON 输出，不要输出任何其他文字。',
     'JSON 结构：',
-    '{"summary":"本章摘要(80-150字,第三人称,含关键结果)","characterStateChanges":[{"name":"已有设定中的角色名","state":"本章结束时的状态(位置/伤势/实力/关系变化)","quote":"支撑该状态的原文摘录(≤60字)"}],"knowledgeUpdates":[{"name":"角色名","fact":"该角色本章新得知的事实(一句话)"}],"newSettings":[{"kind":"character|world|item|faction","name":"","summary":"50-100字","tags":["标签"],"quote":"该条目首次出现的原文摘录(≤60字)"}],"newForeshadows":[{"desc":"新埋伏笔描述","suggestPayoffAt":预估回收章号,"quote":"埋伏笔处的原文摘录(≤60字)"}],"timeline":[{"scene":"场景名(可省略)","start":"该场景开始时的时间表述","gap":"与上一场景的时间间隔","duration":"场景持续时长","end":"场景结束时的时间表述"}],"hookOk":true/false}',
+    '{"summary":"本章摘要(80-150字,第三人称,含关键结果)","paidForeshadows":[已回收伏笔的编号],"characterStateChanges":[{"name":"已有设定中的角色名","state":"本章结束时的状态(位置/伤势/实力/关系变化)","quote":"支撑该状态的原文摘录(≤60字)"}],"knowledgeUpdates":[{"name":"角色名","fact":"该角色本章新得知的事实(一句话)"}],"newSettings":[{"kind":"character|world|item|faction","name":"","summary":"50-100字","tags":["标签"],"quote":"该条目首次出现的原文摘录(≤60字)"}],"newForeshadows":[{"desc":"新埋伏笔描述","suggestPayoffAt":预估回收章号,"quote":"埋伏笔处的原文摘录(≤60字)"}],"timeline":[{"scene":"场景名(可省略)","start":"该场景开始时的时间表述","gap":"与上一场景的时间间隔","duration":"场景持续时长","end":"场景结束时的时间表述"}],"hookOk":true/false}',
     '规则：',
+    '- paidForeshadows 只能填【待回收伏笔清单】里的编号（整数数组）。只填本章正文里**明确兑现、揭晓或彻底关闭**的；只是提到、铺垫、暗示但没兑现的一律不填。没有就填 []。',
     '- characterStateChanges 只写已有设定条目里的角色；newSettings 只收本章新出现且后续会用到的条目（3 个以内）。',
     '- quote 一律逐字摘录原文、不超过 60 字；找不到就省略该字段，不要编造。',
     '- knowledgeUpdates 只记「角色第一次知道」的信息差（谁知道了什么秘密/消息），公共事件不用记（3 个以内）。',
@@ -812,7 +819,15 @@ export function buildFinalizePrompts(input: FinalizeInput): string {
     input.content,
     '',
     `已有设定条目：${input.knownSettings.join('、') || '（无）'}`,
-  ].join('\n')
+  ]
+  if (openFores.length > 0) {
+    lines.push(
+      '',
+      '【待回收伏笔清单】（paidForeshadows 只能引用这里的编号）',
+      ...openFores.map(f => `[${f.no}] 第 ${f.plantedAt} 章埋下：${f.desc}`),
+    )
+  }
+  return lines.join('\n')
 }
 
 /** 时间锚（与 domain TimelineAnchor 同构；LLM 缺 gap/duration 时程序兜底空串）。 */
@@ -826,6 +841,8 @@ export interface FinalizeAnchor {
 
 export interface FinalizeExtract {
   summary: string
+  /** 本章回收的伏笔编号（对应 buildFinalizePrompts 传入的 openForeshadows[].no）。 */
+  paidForeshadowNos: number[]
   characterStateChanges: { name: string; state: string; quote?: string }[]
   knowledgeUpdates: { name: string; fact: string }[]
   newSettings: { kind: string; name: string; summary: string; tags: string[]; quote?: string }[]
@@ -840,11 +857,20 @@ export function parseFinalizeExtract(text: string): FinalizeExtract | null {
   if (typeof raw['summary'] !== 'string' || !raw['summary'].trim()) return null
   const out: FinalizeExtract = {
     summary: raw['summary'].trim(),
+    paidForeshadowNos: [],
     characterStateChanges: [],
     knowledgeUpdates: [],
     newSettings: [],
     newForeshadows: [],
     timeline: [],
+  }
+  // 已回收伏笔：只收正整数编号，去重；调用方再按清单长度过滤（越界一律丢弃，宁少不多）
+  const paid = raw['paidForeshadows']
+  if (Array.isArray(paid)) {
+    for (const v of paid) {
+      const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v.trim()) : NaN
+      if (Number.isInteger(n) && n > 0 && !out.paidForeshadowNos.includes(n)) out.paidForeshadowNos.push(n)
+    }
   }
   // 出处 quote：逐字摘录 ≤60 字，缺失/非字符串一律省略（sourceChapterNo 由程序侧填，不需 LLM）
   const quoteOf = (rec: Record<string, unknown>): string | undefined =>

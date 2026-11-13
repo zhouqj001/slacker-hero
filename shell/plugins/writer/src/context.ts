@@ -75,11 +75,28 @@ export interface ChapterContext {
   withheld: { name: string; fromVolume: number }[]
   /** 本章所在卷号（卷边界无法判定时为 undefined，此时不做任何隐藏）。 */
   volume?: number
-  stats: { p0Chars: number; p1Chars: number; p2Chars: number; fullSettings: number; nameOnlySettings: number }
+  stats: {
+    p0Chars: number
+    p1Chars: number
+    p2Chars: number
+    fullSettings: number
+    nameOnlySettings: number
+    /** 进 P0 的到期伏笔条数。 */
+    dueForeshadows: number
+    /** 到期伏笔总数（含被降到 P1 的）。 */
+    dueForeshadowsTotal: number
+  }
 }
 
 /** 各层字符预算（溢出按 P2 → P1 低分 → 设定降级为名称的顺序裁）。 */
 export const CONTEXT_BUDGET = { p0: 1600, p1: 1500, p2: 600 } as const
+
+/**
+ * 到期伏笔进 P0 的条数上限。
+ * 伏笔账没有销账兜底时会无限累积（实测一本 100 章的书有 134 条到期），
+ * 全塞 P0 会把设定/摘要挤到只剩名字甚至完全没有——连续性反而更差。
+ */
+export const CONTEXT_P0_FORESHADOWS_MAX = 20
 
 /**
  * 卷边界约定：卷纲摘要末尾写「本卷预计写到第 X 章」（wizard 与开新卷 prompt 都要求）。
@@ -208,15 +225,33 @@ export function buildChapterContext(args: {
     else p2.push(item)
   }
 
-  // 伏笔：本章应回收 → P0；近 20 章内未回收 → P1；stale 仅给带复核标记的行
-  for (const f of args.foreshadows) {
-    if (f.paidAt != null) continue
+  // 伏笔：本章应回收 → P0（排序后限前 N 条，其余降 P1）；近 20 章内未回收 → P1；stale 仅给带复核标记的行
+  const foreshadowLine = (f: ContextForeshadow): string => {
     const suggest = f.suggestPayoffAt
-    const due = suggest != null && suggest <= no
-    const recent = f.plantedAt >= no - 20
     const body = `「${f.desc}」（第 ${f.plantedAt} 章埋设${suggest != null ? `，建议第 ${suggest} 章前后回收` : ''}）${f.stale ? '（待复核，旧记录可能过时）' : ''}`
-    if (due) p0.push({ id: `fs:${f.desc}`, kind: 'foreshadow', text: `- ${body}`, tier: 0, score: 90, stale: f.stale })
-    else if (recent && !f.stale) p1.push({ id: `fs:${f.desc}`, kind: 'foreshadow', text: `- ${body}`, tier: 1, score: 40 })
+    return `- ${body}`
+  }
+  const openFores = args.foreshadows.filter(f => f.paidAt == null)
+  // 逾期最久的排最前：suggestPayoffAt 升序 → 埋设章升序 → 描述（保证排序稳定）
+  const dueFores = openFores
+    .filter(f => f.suggestPayoffAt != null && (f.suggestPayoffAt as number) <= no)
+    .sort((a, b) =>
+      (a.suggestPayoffAt ?? 0) - (b.suggestPayoffAt ?? 0)
+      || a.plantedAt - b.plantedAt
+      || a.desc.localeCompare(b.desc))
+  for (const f of dueFores.slice(0, CONTEXT_P0_FORESHADOWS_MAX)) {
+    p0.push({ id: `fs:${f.desc}`, kind: 'foreshadow', text: foreshadowLine(f), tier: 0, score: 90, stale: f.stale })
+  }
+  // 超出的条目降级到 P1（保留描述，让预算按分数裁），而不是直接丢弃：
+  // 逾期账仍是事实，只是不该占满必读位。
+  for (const f of dueFores.slice(CONTEXT_P0_FORESHADOWS_MAX)) {
+    p1.push({ id: `fs:${f.desc}`, kind: 'foreshadow', text: foreshadowLine(f), tier: 1, score: 35, stale: f.stale })
+  }
+  for (const f of openFores) {
+    if (f.suggestPayoffAt != null && f.suggestPayoffAt <= no) continue
+    if (f.plantedAt >= no - 20 && !f.stale) {
+      p1.push({ id: `fs:${f.desc}`, kind: 'foreshadow', text: foreshadowLine(f), tier: 1, score: 40, stale: f.stale })
+    }
   }
 
   // 摘要：payoffOf 指向章 → P0；近 3 章 → P1；更早 5 章 → P2
@@ -292,7 +327,15 @@ export function buildChapterContext(args: {
     nameOnly: [...new Set(cleanNameOnly)],
     withheld,
     ...(volume != null ? { volume } : {}),
-    stats: { p0Chars, p1Chars: charsOf(p1Packed.kept), p2Chars: charsOf(p2Packed.kept), fullSettings, nameOnlySettings: cleanNameOnly.length },
+    stats: {
+      p0Chars,
+      p1Chars: charsOf(p1Packed.kept),
+      p2Chars: charsOf(p2Packed.kept),
+      fullSettings,
+      nameOnlySettings: cleanNameOnly.length,
+      dueForeshadows: Math.min(dueFores.length, CONTEXT_P0_FORESHADOWS_MAX),
+      dueForeshadowsTotal: dueFores.length,
+    },
   }
 }
 
