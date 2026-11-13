@@ -19,6 +19,7 @@ import type { ModelRef } from './config.ts'
 import {
   DEFAULT_STYLE_CARD,
   buildChapterPrompts,
+  buildChapterSummaryPrompts,
   buildCompressSummaryPrompts,
   buildFinalizePrompts,
   buildInspectPrompts,
@@ -30,6 +31,7 @@ import {
   buildWizardPrompts,
   parseArchetypeId,
   parseBeatsProposal,
+  parseChapterSummary,
   parseCompressSummary,
   parseFinalizeExtract,
   parseInspectResult,
@@ -44,6 +46,13 @@ import {
   type LlmErrorInfo,
   type WizardProposal,
 } from './llm.ts'
+import {
+  SUMMARY_BATCH_MAX,
+  clipChapterContent,
+  pickSummaryTargets,
+  summarizeGap,
+  type BackfillRow,
+} from './backfill.ts'
 import { GRADE_POLICIES, GRADE_RANK, analyzeChapter, countWords, goldenRuleFor, type QualityGrade, type QualityIssue } from './quality.ts'
 import {
   INSPECT_REPORT_KEY,
@@ -682,7 +691,7 @@ async function writeLog(
   entry: {
     bookId: string
     no?: number
-    stage: 'generate' | 'beats' | 'finalize' | 'review' | 'rewrite'
+    stage: 'generate' | 'beats' | 'finalize' | 'review' | 'rewrite' | 'summary'
     ok: boolean
     ms: number
     issueCount?: number
@@ -1081,6 +1090,105 @@ async function finalizeChapterCore(opts: {
     outline: { ...b.outline, beats: b.outline.beats.map(x => x.no === no ? { ...x, status: 'finalized' } : x) },
   }))
   return { status: 'ok', items, extract, paidForeshadows, sessionId: result.sessionId, baseline: result.baseline }
+}
+
+// ---------------- 历史摘要补全（summary-only 回填） ----------------
+
+/**
+ * 摘要补全的补全顺序与批量规则在 backfill.ts（纯函数、有单测）。
+ * 这里只负责：取数 → 逐章串行调模型 → 只写 chapter.summary。
+ *
+ * 为什么单独做一条链路而不是复用「定稿回写」：
+ * 定稿会产出设定/伏笔/状态等待确认条目（一百章就是几百条待确认垃圾），
+ * 还会改 beat 状态、销伏笔账——回填历史摘要不需要也不该碰这些。
+ */
+
+/** 同书只允许一个补全任务（两个窗口同时跑会重复烧额度、进度互相覆盖）。 */
+interface SummaryRuntime {
+  bookId: string
+  startedAt: number
+  total: number
+  done: number
+  failed: number
+  currentNo: number | null
+  stop: () => void
+}
+
+const summaryRuntimes = new Map<string, SummaryRuntime>()
+
+/** 把一章的补全字段投影出来（一次扫全表，避免循环里反复扫）。 */
+function backfillRowsOf(domain: WriterDomain, bookId: string): BackfillRow[] {
+  const rows: BackfillRow[] = []
+  for (const [, ch] of domain.table('chapter').entries()) {
+    if (ch.bookId !== bookId) continue
+    rows.push({
+      no: ch.no,
+      title: ch.title,
+      words: ch.words,
+      hasContent: ch.content.trim() !== '',
+      summary: ch.summary ?? '',
+      stale: ch.summaryStale === true,
+    })
+  }
+  return rows.sort((a, b) => a.no - b.no)
+}
+
+type SummarizeOutcome =
+  | { status: 'ok'; summary: string; ms: number }
+  | { status: 'fail'; info: LlmErrorInfo; ms: number }
+
+/**
+ * 单章补摘要：读正文 → 一次 LLM → 只写 chapter.summary + summaryStale:false。
+ *
+ * 刻意不写 book.memorySummary：那是滚动压缩的领地，回填历史章时覆盖它，
+ * 等于把「截至第 N 章的全书摘要」退化成「最后一章摘要」，比空着更误导。
+ */
+async function summarizeChapterCore(opts: {
+  domain: WriterDomain
+  ctrl: WriterSessionController
+  signal: AbortSignal
+  bookId: string
+  no: number
+  selection?: ModelRef
+}): Promise<SummarizeOutcome> {
+  const { domain, no } = opts
+  const ch = getChapter(domain, opts.bookId, no)
+  if (!ch || ch.content.trim() === '') {
+    return { status: 'fail', info: { code: 'CHAPTER_EMPTY', zh: '本章没有正文', action: '跳过即可' }, ms: 0 }
+  }
+  const t0 = Date.now()
+  const result = await askSession(opts.ctrl, {
+    title: `补摘要：第${no}章`,
+    prompt: buildChapterSummaryPrompts({
+      chapterNo: no,
+      chapterTitle: ch.title,
+      content: clipChapterContent(ch.content),
+    }),
+    signal: opts.signal,
+    task: 'utility',
+    selection: opts.selection,
+  })
+  const summary = result.failure ? null : parseChapterSummary(result.text)
+  if (!summary) {
+    const info = result.failure ?? resolveLlmError('MALFORMED_RESPONSE')
+    const ms = Date.now() - t0
+    void writeLog(domain, {
+      bookId: opts.bookId, no, stage: 'summary', ok: false, ms,
+      model: result.model ?? modelLabel(opts.selection), err: info.code,
+    })
+    return { status: 'fail', info, ms }
+  }
+  const ms = Date.now() - t0
+  // 重新取一次：LLM 调用期间用户可能改过这一章（避免用旧快照把新正文盖掉）
+  const latest = getChapter(domain, opts.bookId, no)
+  if (latest) {
+    await domain.table('chapter').put(latest.id, { ...latest, summary, summaryStale: false, updatedAt: Date.now() })
+  }
+  void writeLog(domain, {
+    bookId: opts.bookId, no, stage: 'summary', ok: true, ms,
+    model: result.model ?? modelLabel(opts.selection),
+  })
+  return { status: 'ok', summary, ms }
 }
 
 /** 单条待确认记忆入册（按 kind 落表；返回 skipped 原因，最后删除该条）。memory/confirm 路由与一键成书共用。 */
@@ -2301,6 +2409,146 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
         ok: true,
         data: { pending: out.items, extract: out.extract, paidForeshadows: out.paidForeshadows, sessionId: out.sessionId, baseline: out.baseline },
       })
+    }),
+
+    // ---------------- 历史摘要补全（summary-only 回填） ----------------
+
+    /** 摘要缺口：前端据它决定「还有多少章没摘要 / 多少章待复核」。 */
+    route('/api/writer/chapter/summary-gap', ['GET'], async (request) => {
+      const book = getBook(domain, queryOf(request).get('bookId'))
+      const gap = summarizeGap(backfillRowsOf(domain, book.id))
+      const running = summaryRuntimes.get(book.id)
+      return json({
+        ok: true,
+        data: {
+          ...gap,
+          running: running
+            ? { total: running.total, done: running.done, failed: running.failed, currentNo: running.currentNo, startedAt: running.startedAt }
+            : null,
+        },
+      })
+    }),
+
+    /**
+     * POST /api/writer/chapter/summary-backfill —— 历史章摘要批量补全（SSE 进度）。
+     *
+     * 只补摘要：不产待确认条目、不改 beat 状态、不销伏笔账、不动全局滚动摘要
+     * （回填历史章时覆盖 memorySummary，等于把「全书前情」退化成「最后一章摘要」）。
+     * 一章一次 LLM 调用、串行跑——并发只会互相抢额度且日志串号。
+     * 可中断：断开或点「停止」立即中止当前调用；已写入的章保留，重跑自动从缺口继续（幂等）。
+     */
+    route('/api/writer/chapter/summary-backfill', ['POST'], async (request) => {
+      const body = await readJson<SessionBody & {
+        bookId?: string
+        from?: number
+        to?: number
+        /** true = 已有摘要也重补（全量重跑）。 */
+        force?: boolean
+        limit?: number
+      }>(request) ?? {}
+      const book = getBook(domain, body.bookId)
+      const running = summaryRuntimes.get(book.id)
+      if (running) {
+        return sseSingleFrame({
+          type: 'error',
+          code: 'BUSY',
+          message: `这本书正在补摘要（已完成 ${running.done}/${running.total}${running.currentNo != null ? `，正在第 ${running.currentNo} 章` : ''}），请等它结束`,
+        })
+      }
+      const rows = backfillRowsOf(domain, book.id)
+      const limit = Math.min(Math.max(Math.floor(body.limit ?? SUMMARY_BATCH_MAX), 1), SUMMARY_BATCH_MAX)
+      const noFilter = { from: body.from, to: body.to, force: body.force === true }
+      const nos = pickSummaryTargets(rows, { ...noFilter, limit })
+      if (nos.length === 0) {
+        return sseSingleFrame({
+          type: 'done', done: 0, failed: 0, remaining: 0, total: rows.filter(r => r.hasContent).length,
+          elapsedMs: 0, stopped: false, message: '没有待补的章节摘要',
+        })
+      }
+      const titleByNo = new Map(rows.map(r => [r.no, r.title]))
+      const stream = new ReadableStream({
+        async start(controller) {
+          const enc = new TextEncoder()
+          let closed = false
+          const send = (data: object): void => {
+            if (closed) return
+            try { controller.enqueue(enc.encode(sseEvent(data))) } catch { closed = true }
+          }
+          const ping = setInterval(() => send({ type: 'ping', ts: Date.now() }), 15000)
+          const startedAt = Date.now()
+          // 本地中止信号：随客户端断连，也能被服务端主动触发，让正在跑的 LLM 立刻中断
+          const ctrl = new AbortController()
+          const onClientAbort = (): void => ctrl.abort()
+          request.signal.addEventListener('abort', onClientAbort)
+          let done = 0
+          let failed = 0
+          const runtime: SummaryRuntime = {
+            bookId: book.id,
+            startedAt,
+            total: nos.length,
+            done: 0,
+            failed: 0,
+            currentNo: null,
+            stop: () => ctrl.abort(),
+          }
+          summaryRuntimes.set(book.id, runtime)
+          const gapBefore = summarizeGap(rows, noFilter)
+          send({
+            type: 'start',
+            total: nos.length,
+            nos,
+            remaining: Math.max(0, gapBefore.pending - nos.length),
+            message: `本次补 ${nos.length} 章（待补共 ${gapBefore.pending} 章）`,
+          })
+          try {
+            for (let i = 0; i < nos.length; i++) {
+              if (ctrl.signal.aborted) break
+              const no = nos[i]
+              runtime.currentNo = no
+              send({ type: 'chapter/start', no, index: i + 1, total: nos.length, title: titleByNo.get(no) ?? '' })
+              const out = await summarizeChapterCore({
+                domain,
+                ctrl: sessionCtrl(),
+                signal: ctrl.signal,
+                bookId: book.id,
+                no,
+                selection: resolveModelRef('utility', domain, config),
+              })
+              // 中止导致的失败不计入失败数（否则「我点了停止」会显示成一堆错误）
+              if (out.status === 'ok') {
+                done++
+                runtime.done = done
+                send({ type: 'chapter/done', no, index: i + 1, total: nos.length, chars: out.summary.length, ms: out.ms })
+              } else if (!ctrl.signal.aborted) {
+                failed++
+                runtime.failed = failed
+                send({
+                  type: 'chapter/fail', no, index: i + 1, total: nos.length,
+                  code: out.info.code, message: `${out.info.zh}：${out.info.action}`,
+                })
+              }
+            }
+          } finally {
+            runtime.currentNo = null
+            clearInterval(ping)
+            request.signal.removeEventListener('abort', onClientAbort)
+            summaryRuntimes.delete(book.id)
+            // 收尾重算缺口：中断时也能如实说「还剩多少章」
+            const gap = summarizeGap(backfillRowsOf(domain, book.id))
+            send({
+              type: 'done',
+              done,
+              failed,
+              remaining: gap.pending,
+              total: gap.total,
+              elapsedMs: Date.now() - startedAt,
+              stopped: ctrl.signal.aborted,
+            })
+            try { controller.close() } catch { /* 已关 */ }
+          }
+        },
+      })
+      return sseResponse(stream)
     }),
 
     // 记忆确认：approve=false 仅删除；approve=true 按 kind 入册后删除。

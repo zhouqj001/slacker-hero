@@ -361,7 +361,7 @@ export interface WriterLog {
   id: string
   bookId: string
   no?: number
-  stage: 'generate' | 'beats' | 'finalize' | 'review' | 'rewrite'
+  stage: 'generate' | 'beats' | 'finalize' | 'review' | 'rewrite' | 'summary'
   ok: boolean
   ms: number
   issueCount?: number
@@ -638,6 +638,7 @@ export const LOG_STAGE_LABEL: Record<string, string> = {
   finalize: '定稿回写',
   review: 'LLM 审稿',
   rewrite: '改稿',
+  summary: '补摘要',
 }
 
 /** 审稿 issue 级别标签。 */

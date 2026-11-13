@@ -975,6 +975,50 @@ export function parseCompressSummary(text: string): string | null {
 }
 
 // ------------------------------------------------------------------
+// 章节摘要补全（历史数据回填：只出摘要，不产待确认条目）
+// ------------------------------------------------------------------
+
+/** 单章摘要提取输入。 */
+export interface ChapterSummaryInput {
+  chapterNo: number
+  chapterTitle: string
+  content: string
+  /** 摘要字数上限（默认 150）。 */
+  targetChars?: number
+}
+
+/**
+ * 摘要提取 prompt：只读正文，只输出一段前情提要。
+ *
+ * 与 buildFinalizePrompts 的区别在于**只要摘要**：不带设定清单、不带伏笔清单、
+ * 不要求其余字段。历史章批量回填是「一章一次调用」，prompt 越小越快；
+ * 也不会因为模型顺手多提几条设定，在待确认区堆出几百条没人看的垃圾。
+ */
+export function buildChapterSummaryPrompts(input: ChapterSummaryInput): string {
+  const target = input.targetChars ?? 150
+  return [
+    '你在给一部长篇小说写「每章前情提要」。阅读下面这一章正文，写一段摘要。',
+    '严格按 JSON 输出，不要输出任何其他文字：{"summary":"..."}',
+    '规则：',
+    `- 长 80-${target} 字，第三人称客观陈述，不要用「本章」「作者」「读者」这类元叙述。`,
+    '- 说清这一章发生了什么：谁做了什么、结果如何、结尾留下什么悬念。',
+    '- 只写正文里明确写出来的事，不要推测动机，不要补充正文之外的信息。',
+    '- 人名、地名、称谓沿用正文原词，不要换说法。',
+    '- summary 要能独立当「前情提要」用：单独看这一段就知道剧情推进到哪了。',
+    '',
+    `第 ${input.chapterNo} 章《${input.chapterTitle.trim() || '无标题'}》正文：`,
+    input.content,
+  ].join('\n')
+}
+
+/** 解析摘要补全结果；缺失/空返回 null（调用方记一次失败，下次再补）。 */
+export function parseChapterSummary(text: string): string | null {
+  const raw = parseJsonLoose<Record<string, unknown>>(text)
+  if (!raw || typeof raw['summary'] !== 'string' || !raw['summary'].trim()) return null
+  return raw['summary'].trim().slice(0, 400)
+}
+
+// ------------------------------------------------------------------
 // 记忆条目复核（出处章被重写后，按当前正文重提取一条记录）
 // ------------------------------------------------------------------
 

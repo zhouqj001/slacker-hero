@@ -517,7 +517,7 @@ packages:
     version: 0.3.0
 
   '@slacker/writer@file:deps/slacker-writer-0.1.0.tgz':
-    resolution: {integrity: sha512-mpOc4UF7I+RTas1QkqvlL9q/9hHrmVId27AYAohaBttKQdhU0DV2orkulbhNaMo/WphWwdjBRHbRqPc7WrRbJg==, tarball: file:deps/slacker-writer-0.1.0.tgz}
+    resolution: {integrity: sha512-aVXTyJM0dh+nAbcRiVA9CapA4/79xv5hxENVTPZcwONtdOUh6h3FrU++yhD6X8DonH7lBQVTZj6gx/FlAgONJQ==, tarball: file:deps/slacker-writer-0.1.0.tgz}
     version: 0.1.0
 
   '@standard-schema/spec@1.1.0':

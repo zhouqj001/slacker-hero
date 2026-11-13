@@ -248,7 +248,8 @@ export const LogSchema = z.object({
   bookId: z.string(),
   /** 关联章号（卷级操作如续排/向导可缺省）。 */
   no: z.number().int().optional(),
-  stage: z.enum(['generate', 'beats', 'finalize', 'review', 'rewrite']),
+  // 'summary' = 历史章摘要补全（summary-only 回填，不动设定/伏笔/beat）
+  stage: z.enum(['generate', 'beats', 'finalize', 'review', 'rewrite', 'summary']),
   ok: z.boolean(),
   tokens: z.number().int().optional(),
   ms: z.number().int(),

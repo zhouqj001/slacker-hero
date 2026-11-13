@@ -126,6 +126,33 @@ interface InspectRunState {
   warns: string[]
 }
 
+/** 历史摘要补全的运行态（一章一次 LLM，串行；可中断）。 */
+interface SummaryRunState {
+  total: number
+  done: number
+  failed: number
+  /** 上次收尾后仍待补的章数（完成后按钮文案要靠它）。 */
+  remaining: number
+  message: string
+  phase: 'run' | 'done'
+  currentNo: number | null
+  currentIndex: number
+  startedAt: number
+  elapsedMs: number
+  /** 失败章（章号 + 原因），完成后列出来让人知道哪几章没补上。 */
+  failures: { no: number; message: string }[]
+}
+
+/** 摘要缺口（缺摘要 / 待复核）。 */
+interface SummaryGap {
+  total: number
+  missing: number
+  stale: number
+  pending: number
+  nos: number[]
+  running: { total: number; done: number; failed: number; currentNo: number | null; startedAt: number } | null
+}
+
 /** 体检报告筛选维度。 */
 type InspectFilter = 'all' | 'high' | 'mid' | 'low' | 'failed'
 
@@ -256,6 +283,12 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
   const [memBusy, setMemBusy] = useState(false)
   const [confirmBusy, setConfirmBusy] = useState<string | null>(null)
   const memSess = useRef<{ sessionId?: string; baseline?: number }>({})
+  /** 历史摘要补全：缺口统计（进入「记忆」页时拉一次）与本次运行态。 */
+  const [sumGap, setSumGap] = useState<SummaryGap | null>(null)
+  const [sumRun, setSumRun] = useState<SummaryRunState | null>(null)
+  const sumAbort = useRef<AbortController | null>(null)
+  /** 同 inspectMine：完成后 abort ref 不会自动清空，不能拿它判断「本窗口是否在跑」。 */
+  const sumMine = useRef(false)
 
   // ── 一键成书 ──
   const [bookFrom, setBookFrom] = useState(1)
@@ -363,6 +396,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       beatsAbort.current?.abort()
       bookAbort.current?.abort()
       inspectAbort.current?.abort()
+      sumAbort.current?.abort()
     }
   }, [reloadChapters, reloadDetail])
 
@@ -1182,6 +1216,124 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       setMemoryBusy(null)
     }
   }, [bookId, reloadDetail, showToast])
+
+  /* ── 历史摘要补全（summary-only 回填）：只写 chapter.summary ──── */
+
+  /** 拉缺口统计（缺摘要 / 待复核章数）。 */
+  const reloadSummaryGap = useCallback(() => {
+    void apiGet<SummaryGap>(`/api/writer/chapter/summary-gap?bookId=${encodeURIComponent(bookId)}`)
+      .then(g => setSumGap(g))
+      .catch(() => {})
+  }, [bookId])
+
+  /**
+   * 批量补摘要。force=true 时连已有摘要也重补。
+   * 一次最多 30 章（后端封顶），跑完再点一次继续——比一个请求挂十几分钟稳。
+   */
+  const startSummaryBackfill = useCallback((force: boolean) => {
+    if (sumMine.current) {
+      showToast('正在补摘要，请等它结束或先点停止', true)
+      return
+    }
+    sumAbort.current?.abort()
+    const ctrl = new AbortController()
+    sumAbort.current = ctrl
+    sumMine.current = true
+    const startedAt = Date.now()
+    const failures: { no: number; message: string }[] = []
+    setSumRun({
+      total: 0, done: 0, failed: 0, remaining: 0, message: '正在准备…', phase: 'run',
+      currentNo: null, currentIndex: 0, startedAt, elapsedMs: 0, failures: [],
+    })
+    void postSse('/api/writer/chapter/summary-backfill', { bookId, ...(force ? { force: true } : {}) }, frame => {
+      const type = frameStr(frame, 'type')
+      if (type === 'start') {
+        const total = frameNum(frame, 'total') ?? 0
+        const remaining = frameNum(frame, 'remaining') ?? 0
+        if (total === 0) {
+          // 服务端直接收尾的短路帧：这里必须自己转 done，否则进度条永远挂着
+          setSumRun(r => r ? { ...r, phase: 'done', total: 0, remaining, message: frameStr(frame, 'message') || '没有待补的章节摘要' } : r)
+          return true
+        }
+        setSumRun(r => r ? { ...r, total, remaining, message: frameStr(frame, 'message') || `本次补 ${total} 章…` } : r)
+        return false
+      }
+      if (type === 'chapter/start') {
+        const no = frameNum(frame, 'no') ?? 0
+        const index = frameNum(frame, 'index') ?? 0
+        setSumRun(r => r ? { ...r, currentNo: no, currentIndex: index, message: `正在补第 ${no} 章摘要…` } : r)
+        return false
+      }
+      if (type === 'chapter/done') {
+        const no = frameNum(frame, 'no') ?? 0
+        const chars = frameNum(frame, 'chars') ?? 0
+        setSumRun(r => r ? {
+          ...r, done: r.done + 1, currentNo: no,
+          message: `第 ${no} 章摘要已写入（${chars} 字）…`,
+        } : r)
+        return false
+      }
+      if (type === 'chapter/fail') {
+        const no = frameNum(frame, 'no') ?? 0
+        const msg = frameStr(frame, 'message') || '模型未返回可用结果'
+        failures.push({ no, message: msg })
+        setSumRun(r => r ? {
+          ...r, failed: r.failed + 1, currentNo: no,
+          failures: [...r.failures, { no, message: msg }],
+          message: `第 ${no} 章没成功：${msg}`,
+        } : r)
+        return false
+      }
+      if (type === 'error') {
+        setSumRun(r => r ? { ...r, phase: 'done', message: frameStr(frame, 'message') || '启动失败' } : r)
+        return true
+      }
+      if (type === 'done') {
+        const done = frameNum(frame, 'done') ?? 0
+        const failed = frameNum(frame, 'failed') ?? 0
+        const remaining = frameNum(frame, 'remaining') ?? 0
+        const stopped = frame['stopped'] === true
+        setSumRun(r => r ? {
+          ...r,
+          phase: 'done',
+          done, failed, remaining,
+          currentNo: null,
+          elapsedMs: frameNum(frame, 'elapsedMs') ?? (Date.now() - startedAt),
+          message: stopped
+            ? `已停止：本次补好 ${done} 章${failed > 0 ? `，失败 ${failed} 章` : ''}；还剩 ${remaining} 章待补`
+            : remaining > 0
+              ? `本次补好 ${done} 章${failed > 0 ? `，失败 ${failed} 章` : ''}；还剩 ${remaining} 章，可再点一次继续`
+              : `全部补完：本次 ${done} 章${failed > 0 ? `，失败 ${failed} 章（可重试）` : ''}`,
+        } : r)
+        reloadDetail()
+        return true
+      }
+      return false
+    }, ctrl.signal)
+      .catch(err => {
+        if (ctrl.signal.aborted) return
+        setSumRun(r => r ? { ...r, phase: 'done', message: `连接中断：${errMsg(err)}` } : r)
+      })
+      .finally(() => {
+        sumMine.current = false
+        reloadSummaryGap()
+      })
+  }, [bookId, reloadDetail, reloadSummaryGap, showToast])
+
+  const stopSummaryBackfill = useCallback(() => {
+    setSumRun(r => r ? { ...r, message: '正在停止…（等当前章收尾）' } : r)
+    sumAbort.current?.abort()
+  }, [])
+
+  /** 切到「记忆」页时拉一次缺口；别处（另一个窗口）正在补时定时刷新进度。 */
+  const sumAway = sumGap?.running != null && sumRun?.phase !== 'run'
+  useEffect(() => {
+    if (tab !== 'memory') return
+    reloadSummaryGap()
+    if (!sumAway) return
+    const t = setInterval(reloadSummaryGap, 4000)
+    return () => clearInterval(t)
+  }, [tab, sumAway, reloadSummaryGap])
 
   /* ── 设定：渐进开放（从第几卷起揭晓）─────────────── */
 
@@ -2046,6 +2198,93 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                 placeholder="当前剧情走到哪了：主线进度、关键人物处境、悬而未决的冲突……"
                 onChange={e => setMemDraft(e.target.value)}
               />
+            </div>
+
+            {/* 章节摘要补全：历史章缺摘要 → 「近 3 章摘要」这一层召回永远是空的 */}
+            <div className={s.card}>
+              <div className={s.row}>
+                <strong>章节摘要补全</strong>
+                <span className={s.tiny}>
+                  摘要只影响召回（近 3 章进必读、近 8 章进背景），不改设定/伏笔/正文，也不需要你逐条确认。
+                  历史章没摘要时，续写只能靠上一章末尾硬接。
+                </span>
+              </div>
+              {sumGap === null ? (
+                <div className={s.tiny}>正在统计…</div>
+              ) : (
+                <div className={s.row}>
+                  <span className={s.muted}>
+                    有正文 {sumGap.total} 章：缺摘要 <strong>{sumGap.missing}</strong> 章，待复核 <strong>{sumGap.stale}</strong> 章，合计待补 <strong>{sumGap.pending}</strong> 章
+                  </span>
+                  <span className={s.spacer} />
+                  {sumGap.pending > 0 ? (
+                    <button
+                      className={s.btnPrimary}
+                      disabled={sumRun?.phase === 'run'}
+                      onClick={() => startSummaryBackfill(false)}
+                      title="从最新章往前补（新章对当前写作立刻有用），一次最多 30 章，跑完可再点"
+                    >
+                      {sumRun?.phase === 'run' ? '补全中…' : `补全摘要（本次最多 30 章）`}
+                    </button>
+                  ) : (
+                    <span className={`${s.tag} ${s.tagOk}`}>全部有摘要</span>
+                  )}
+                  <button
+                    className={s.btnSm}
+                    disabled={sumRun?.phase === 'run' || sumGap.total === 0}
+                    onClick={() => startSummaryBackfill(true)}
+                    title="已有摘要的章也重跑一遍（换模型/改过 prompt 后用；一章一次调用，费额度）"
+                  >
+                    全部重补
+                  </button>
+                </div>
+              )}
+              {sumGap?.running != null && sumRun?.phase !== 'run' && (
+                <div className={s.row}>
+                  <span className={`${s.tag} ${s.tagWarn}`}>别处正在补</span>
+                  <span className={s.tiny}>
+                    另一个窗口正在补这本书的摘要（{sumGap.running.done}/{sumGap.running.total}
+                    {sumGap.running.currentNo != null ? `，正在第 ${sumGap.running.currentNo} 章` : ''}），这里只展示进度。
+                  </span>
+                </div>
+              )}
+              {sumRun && (
+                <div className={s.col}>
+                  <div className={s.row}>
+                    <span className={s.muted}>{sumRun.message}</span>
+                    <span className={s.spacer} />
+                    <span className={s.tiny}>
+                      {sumRun.done + sumRun.failed}/{sumRun.total || '—'}
+                      {sumRun.failed > 0 ? `（失败 ${sumRun.failed}）` : ''}
+                      {sumRun.elapsedMs > 0 ? ` · ${Math.round(sumRun.elapsedMs / 1000)}s` : ''}
+                    </span>
+                    {sumRun.phase === 'run' && (
+                      <button className={s.btnSm} onClick={stopSummaryBackfill}>停止</button>
+                    )}
+                  </div>
+                  {sumRun.total > 0 && (
+                    <div className={s.bar}>
+                      <div
+                        className={s.barFill}
+                        style={{ width: `${Math.min(100, ((sumRun.done + sumRun.failed) / sumRun.total) * 100)}%` }}
+                      />
+                    </div>
+                  )}
+                  {sumRun.phase === 'done' && sumRun.failures.length > 0 && (
+                    <div className={s.tiny}>
+                      没补上的章（可再点一次重试）：
+                      {sumRun.failures.slice(0, 8).map(f => `第 ${f.no} 章（${f.message}）`).join('；')}
+                      {sumRun.failures.length > 8 ? ` 等 ${sumRun.failures.length} 章` : ''}
+                    </div>
+                  )}
+                  {sumRun.phase === 'done' && sumRun.remaining > 0 && (
+                    <div className={s.row}>
+                      <span className={s.tiny}>还剩 {sumRun.remaining} 章待补。</span>
+                      <button className={s.btnSm} onClick={() => startSummaryBackfill(false)}>继续补</button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className={s.row}>
