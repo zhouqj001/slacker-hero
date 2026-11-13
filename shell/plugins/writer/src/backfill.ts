@@ -110,3 +110,39 @@ export function clipChapterContent(content: string): string {
   if (content.length <= SUMMARY_CONTENT_MAX) return content
   return `${content.slice(0, SUMMARY_CONTENT_MAX)}\n\n（正文过长，以上为前 ${SUMMARY_CONTENT_MAX} 字）`
 }
+
+/* ── 全局前情摘要重建（把已有章摘要压成一段全书前情）──────────── */
+
+/**
+ * 每批合并多少章摘要。
+ * 一章摘要 ~150 字，40 章 ≈ 6000 字，一次压缩不会顶到上下文上限；
+ * 再多就分批——让「300 章的书」和「100 章的书」走同一条路径。
+ */
+export const GLOBAL_SUMMARY_BATCH = 40
+/** 单批阶段摘要的目标字数。 */
+export const GLOBAL_SUMMARY_STAGE_CHARS = 300
+/** 最终全局摘要的目标字数（与滚动压缩一致）。 */
+export const GLOBAL_SUMMARY_FINAL_CHARS = 600
+
+/** 分批计划：ranges 是每批覆盖的章号区间，calls 是总共要调几次模型。 */
+export interface GlobalSummaryPlan {
+  ranges: { from: number; to: number; count: number }[]
+  /** 总调用次数 = 批数 + （需要合并时的 1 次）。 */
+  calls: number
+}
+
+/**
+ * 全局摘要重建的分批计划（纯函数）。
+ * 只有一批时不用合并（calls = 1）；多批时最后再压一次（calls = 批数 + 1）。
+ * @param nos 有摘要的章号（升序或乱序皆可，内部排序）
+ */
+export function planGlobalBatches(nos: number[], batch = GLOBAL_SUMMARY_BATCH): GlobalSummaryPlan {
+  const size = Math.max(1, Math.floor(batch))
+  const sorted = [...nos].sort((a, b) => a - b)
+  const ranges: GlobalSummaryPlan['ranges'] = []
+  for (let i = 0; i < sorted.length; i += size) {
+    const slice = sorted.slice(i, i + size)
+    ranges.push({ from: slice[0], to: slice[slice.length - 1], count: slice.length })
+  }
+  return { ranges, calls: ranges.length + (ranges.length > 1 ? 1 : 0) }
+}

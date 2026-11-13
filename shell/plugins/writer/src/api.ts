@@ -47,9 +47,12 @@ import {
   type WizardProposal,
 } from './llm.ts'
 import {
+  GLOBAL_SUMMARY_FINAL_CHARS,
+  GLOBAL_SUMMARY_STAGE_CHARS,
   SUMMARY_BATCH_MAX,
   clipChapterContent,
   pickSummaryTargets,
+  planGlobalBatches,
   summarizeGap,
   type BackfillRow,
 } from './backfill.ts'
@@ -1352,6 +1355,130 @@ async function compressMemory(opts: {
 }
 
 // ------------------------------------------------------------------
+// 全局前情摘要重建（历史数据回填：把已有章摘要压成一段全书前情）
+// ------------------------------------------------------------------
+
+/**
+ * 按现有章摘要重建 book.memorySummary。
+ *
+ * 为什么需要它：滚动压缩（compressMemory）每次只吃「memoryThroughChapter 之后
+ * 新增的几章」，历史 100 章从来没被压过，memoryThroughChapter 一直是空的 →
+ * 上下文装配的 P2 层「全局前情」永远空着。补完章摘要之后仍然缺这一步。
+ *
+ * 分批规则在 backfill.ts（planGlobalBatches，有单测）：
+ * ≤40 章一次压完；更多则先按 40 章一批压成阶段摘要，再合并成一段。
+ * 100 章 = 3 批 + 1 次合并 = 4 次调用，比逐章滚动压缩便宜得多。
+ */
+async function rebuildGlobalSummary(opts: {
+  domain: WriterDomain
+  ctrl: WriterSessionController
+  signal: AbortSignal
+  bookId: string
+  selection?: ModelRef
+  /** 进度回调（SSE 推给前端；不传则静默）。 */
+  onStep?: (message: string, index: number, total: number) => void
+}): Promise<
+  | { ok: true; summary: string; throughNo: number; chapters: number; batches: number }
+  | { ok: false; info: LlmErrorInfo }
+> {
+  const { domain, ctrl, signal } = opts
+  const book = getBook(domain, opts.bookId)
+  const withSummary = ([...domain.table('chapter').entries()]
+    .map(([, v]) => v as ChapterRec)
+    .filter(c => c.bookId === book.id && !!c.summary?.trim())
+    .sort((a, b) => a.no - b.no))
+  if (withSummary.length === 0) {
+    return { ok: false, info: { code: 'NO_SUMMARY', zh: '还没有任何章节摘要', action: '先用「章节摘要补全」把摘要补上' } }
+  }
+  const throughNo = withSummary[withSummary.length - 1].no
+  // 分批计划（含总调用次数）在 backfill.ts 统一算，这里按每批条数切片
+  const plan = planGlobalBatches(withSummary.map(c => c.no))
+  const chunks: ChapterRec[][] = []
+  let cursor = 0
+  for (const r of plan.ranges) {
+    chunks.push(withSummary.slice(cursor, cursor + r.count))
+    cursor += r.count
+  }
+  const total = plan.calls
+  let step = 0
+  const line = (c: ChapterRec): string => `第${c.no}章：${(c.summary ?? '').trim()}`
+  const stages: string[] = []
+  for (const [i, chunk] of chunks.entries()) {
+    const from = chunk[0].no
+    const to = chunk[chunk.length - 1].no
+    opts.onStep?.(`正在压缩第 ${from}–${to} 章（${i + 1}/${chunks.length}）`, ++step, total)
+    const single = chunks.length === 1
+    const t0 = Date.now()
+    const r = await askSession(ctrl, {
+      title: `全局摘要：${book.name}（第 ${from}–${to} 章）`,
+      prompt: buildCompressSummaryPrompts({
+        oldSummary: '',
+        newSummary: chunk.map(line).join('\n'),
+        throughNo: to,
+        targetChars: single ? GLOBAL_SUMMARY_FINAL_CHARS : GLOBAL_SUMMARY_STAGE_CHARS,
+      }),
+      signal,
+      task: 'utility',
+      selection: opts.selection,
+    })
+    const text = r.failure ? null : parseCompressSummary(r.text)
+    if (!text) {
+      const info = r.failure ?? resolveLlmError('MALFORMED_RESPONSE')
+      void writeLog(domain, {
+        bookId: book.id, stage: 'summary', ok: false, ms: Date.now() - t0,
+        model: r.model ?? modelLabel(opts.selection), err: info.code,
+      })
+      return { ok: false, info }
+    }
+    void writeLog(domain, {
+      bookId: book.id, stage: 'summary', ok: true, ms: Date.now() - t0,
+      model: r.model ?? modelLabel(opts.selection),
+    })
+    stages.push(text)
+  }
+  let merged = stages[0]
+  if (stages.length > 1) {
+    opts.onStep?.(`正在合并 ${stages.length} 段阶段摘要`, ++step, total)
+    const t0 = Date.now()
+    const r = await askSession(ctrl, {
+      title: `全局摘要合并：${book.name}`,
+      prompt: buildCompressSummaryPrompts({
+        oldSummary: stages[0],
+        newSummary: stages.slice(1).join('\n\n'),
+        throughNo,
+        targetChars: GLOBAL_SUMMARY_FINAL_CHARS,
+      }),
+      signal,
+      task: 'utility',
+      selection: opts.selection,
+    })
+    const text = r.failure ? null : parseCompressSummary(r.text)
+    if (!text) {
+      const info = r.failure ?? resolveLlmError('MALFORMED_RESPONSE')
+      void writeLog(domain, {
+        bookId: book.id, stage: 'summary', ok: false, ms: Date.now() - t0,
+        model: r.model ?? modelLabel(opts.selection), err: info.code,
+      })
+      return { ok: false, info }
+    }
+    void writeLog(domain, {
+      bookId: book.id, stage: 'summary', ok: true, ms: Date.now() - t0,
+      model: r.model ?? modelLabel(opts.selection),
+    })
+    merged = text
+  }
+  await domain.table('book').update(book.id, b => ({
+    ...b,
+    memorySummary: merged,
+    memoryThroughChapter: throughNo,
+    memoryCompressedAt: Date.now(),
+    memorySummaryStale: false,
+    updatedAt: Date.now(),
+  }))
+  return { ok: true, summary: merged, throughNo, chapters: withSummary.length, batches: chunks.length }
+}
+
+// ------------------------------------------------------------------
 // 全书体检：报告读写（纯逻辑在 inspect.ts：分段/去重/结构）
 // ------------------------------------------------------------------
 
@@ -2544,6 +2671,61 @@ export function writerRoutes(domain: WriterDomain, ctx: Context, config: WriterC
               elapsedMs: Date.now() - startedAt,
               stopped: ctrl.signal.aborted,
             })
+            try { controller.close() } catch { /* 已关 */ }
+          }
+        },
+      })
+      return sseResponse(stream)
+    }),
+
+    /**
+     * POST /api/writer/memory/rebuild —— 按现有章节摘要重建「全局前情摘要」（SSE 进度）。
+     *
+     * 补完章摘要之后仍然缺的一步：滚动压缩只吃「memoryThroughChapter 之后新增的章」，
+     * 历史章从没被压过时全局摘要永远是空的，P2 层「全局前情」也就一直空着。
+     * 覆盖 book.memorySummary（作者手改过的内容会被替换，前端做了二次确认）。
+     */
+    route('/api/writer/memory/rebuild', ['POST'], async (request) => {
+      const body = await readJson<SessionBody & { bookId?: string }>(request) ?? {}
+      const book = getBook(domain, body.bookId)
+      const stream = new ReadableStream({
+        async start(controller) {
+          const enc = new TextEncoder()
+          let closed = false
+          const send = (data: object): void => {
+            if (closed) return
+            try { controller.enqueue(enc.encode(sseEvent(data))) } catch { closed = true }
+          }
+          const ping = setInterval(() => send({ type: 'ping', ts: Date.now() }), 15000)
+          const ctrl = new AbortController()
+          const onClientAbort = (): void => ctrl.abort()
+          request.signal.addEventListener('abort', onClientAbort)
+          try {
+            const out = await rebuildGlobalSummary({
+              domain,
+              ctrl: sessionCtrl(),
+              signal: ctrl.signal,
+              bookId: book.id,
+              selection: resolveModelRef('utility', domain, config),
+              onStep: (message, index, total) => send({ type: 'step', message, index, total }),
+            })
+            if (!out.ok) {
+              send({ type: 'error', code: out.info.code, message: `${out.info.zh}：${out.info.action}` })
+            } else {
+              send({
+                type: 'done',
+                throughNo: out.throughNo,
+                chapters: out.chapters,
+                batches: out.batches,
+                chars: out.summary.length,
+                stopped: ctrl.signal.aborted,
+              })
+            }
+          } catch (err) {
+            send({ type: 'error', code: 'SERVER', message: err instanceof Error ? err.message : String(err) })
+          } finally {
+            clearInterval(ping)
+            request.signal.removeEventListener('abort', onClientAbort)
             try { controller.close() } catch { /* 已关 */ }
           }
         },

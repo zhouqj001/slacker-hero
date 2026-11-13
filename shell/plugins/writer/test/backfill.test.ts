@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  GLOBAL_SUMMARY_BATCH,
   SUMMARY_CONTENT_MAX,
   clipChapterContent,
   pickSummaryTargets,
+  planGlobalBatches,
   summarizeGap,
   type BackfillRow,
 } from '../src/backfill.ts'
@@ -83,4 +85,44 @@ test('超长正文按上限截断，并留一行说明', () => {
 test('未超长的正文原样返回（不引入多余改动）', () => {
   const short = '很短的一章正文。'
   assert.equal(clipChapterContent(short), short)
+})
+
+/* ── 全局前情摘要重建的分批计划 ───────────────────────── */
+
+const nosOf = (n: number): number[] => Array.from({ length: n }, (_, i) => i + 1)
+
+test('一批够用时不合并：calls = 1', () => {
+  const plan = planGlobalBatches(nosOf(10))
+  assert.equal(plan.ranges.length, 1)
+  assert.deepEqual(plan.ranges[0], { from: 1, to: 10, count: 10 })
+  assert.equal(plan.calls, 1)
+})
+
+test('刚好等于批大小时仍是 1 次（不多付一次合并调用）', () => {
+  const plan = planGlobalBatches(nosOf(GLOBAL_SUMMARY_BATCH))
+  assert.equal(plan.ranges.length, 1)
+  assert.equal(plan.calls, 1)
+})
+
+test('100 章 → 3 批 + 1 次合并 = 4 次调用', () => {
+  const plan = planGlobalBatches(nosOf(100))
+  assert.equal(plan.ranges.length, 3)
+  assert.deepEqual(plan.ranges.map(r => [r.from, r.to]), [[1, 40], [41, 80], [81, 100]])
+  assert.equal(plan.calls, 4)
+})
+
+test('乱序章号也能正确分批（内部排序）', () => {
+  const plan = planGlobalBatches([9, 1, 5, 3], 2)
+  assert.deepEqual(plan.ranges.map(r => [r.from, r.to]), [[1, 3], [5, 9]])
+  assert.equal(plan.calls, 3)
+})
+
+test('空输入不产生调用', () => {
+  assert.deepEqual(planGlobalBatches([]), { ranges: [], calls: 0 })
+})
+
+test('批大小非法时兜底为 1（不会死循环/漏章）', () => {
+  const plan = planGlobalBatches([1, 2, 3], 0)
+  assert.equal(plan.ranges.length, 3)
+  assert.deepEqual(plan.ranges.map(r => r.count), [1, 1, 1])
 })

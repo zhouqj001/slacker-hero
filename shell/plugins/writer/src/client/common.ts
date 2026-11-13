@@ -62,6 +62,8 @@ export interface WriterBook {
     beats: Beat[]
   }
   memorySummary: string
+  /** 全局摘要压缩到的章号（缺省 = 历史章摘要从未被压过）。 */
+  memoryThroughChapter?: number
   createdAt: number
   updatedAt: number
 }

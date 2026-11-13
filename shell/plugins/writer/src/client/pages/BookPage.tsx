@@ -289,6 +289,11 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
   const sumAbort = useRef<AbortController | null>(null)
   /** 同 inspectMine：完成后 abort ref 不会自动清空，不能拿它判断「本窗口是否在跑」。 */
   const sumMine = useRef(false)
+  /** 全局前情摘要重建（按现有章摘要压缩成一段；会覆盖手改内容，因此要二次确认）。 */
+  const [rebuildBusy, setRebuildBusy] = useState(false)
+  const [rebuildConfirm, setRebuildConfirm] = useState(false)
+  const [rebuildMsg, setRebuildMsg] = useState('')
+  const rebuildAbort = useRef<AbortController | null>(null)
 
   // ── 一键成书 ──
   const [bookFrom, setBookFrom] = useState(1)
@@ -397,6 +402,7 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
       bookAbort.current?.abort()
       inspectAbort.current?.abort()
       sumAbort.current?.abort()
+      rebuildAbort.current?.abort()
     }
   }, [reloadChapters, reloadDetail])
 
@@ -1325,6 +1331,62 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
     sumAbort.current?.abort()
   }, [])
 
+  /**
+   * 按现有章摘要重建全局前情摘要（≤40 章一次压完，更多则分批再合并）。
+   * 覆盖 book.memorySummary，所以按钮走一次二次确认。
+   */
+  const rebuildGlobalSummary = useCallback(() => {
+    if (!rebuildConfirm) {
+      setRebuildConfirm(true)
+      setRebuildMsg('会覆盖当前「全局剧情摘要」的内容（手改的也会被替换）。再点一次确认。')
+      return
+    }
+    if (rebuildBusy) return
+    setRebuildConfirm(false)
+    setRebuildBusy(true)
+    setRebuildMsg('正在准备…')
+    const ctrl = new AbortController()
+    rebuildAbort.current = ctrl
+    void postSse('/api/writer/memory/rebuild', { bookId }, frame => {
+      const type = frameStr(frame, 'type')
+      if (type === 'step') {
+        const idx = frameNum(frame, 'index') ?? 0
+        const total = frameNum(frame, 'total') ?? 0
+        const msg = frameStr(frame, 'message') || '处理中…'
+        setRebuildMsg(total > 0 ? `${msg}（${idx}/${total}）` : msg)
+        return false
+      }
+      if (type === 'error') {
+        setRebuildMsg(`重建失败：${frameStr(frame, 'message') || '模型没返回可用结果'}`)
+        return true
+      }
+      if (type === 'done') {
+        const chars = frameNum(frame, 'chars') ?? 0
+        const through = frameNum(frame, 'throughNo') ?? 0
+        const batches = frameNum(frame, 'batches') ?? 1
+        setRebuildMsg(`已重建：截至第 ${through} 章，${chars} 字${batches > 1 ? `（${batches} 批合并）` : ''}`)
+        showToast(`全局前情摘要已重建（截至第 ${through} 章，${chars} 字）`)
+        reloadDetail()
+        return true
+      }
+      return false
+    }, ctrl.signal)
+      .catch(err => {
+        if (!ctrl.signal.aborted) setRebuildMsg(`重建失败：${errMsg(err)}`)
+      })
+      .finally(() => setRebuildBusy(false))
+  }, [bookId, rebuildBusy, rebuildConfirm, reloadDetail, showToast])
+
+  // 二次确认 8 秒后自动复位：避免「点了确认按钮但没再点」，下次误触直接覆盖
+  useEffect(() => {
+    if (!rebuildConfirm) return
+    const t = setTimeout(() => {
+      setRebuildConfirm(false)
+      setRebuildMsg('')
+    }, 8000)
+    return () => clearTimeout(t)
+  }, [rebuildConfirm])
+
   /** 切到「记忆」页时拉一次缺口；别处（另一个窗口）正在补时定时刷新进度。 */
   const sumAway = sumGap?.running != null && sumRun?.phase !== 'run'
   useEffect(() => {
@@ -2187,6 +2249,14 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                 <strong>全局剧情摘要</strong>
                 <span className={s.tiny}>逐章生成时的「前情」来源之一；定稿回写会产生新摘要提案，也可手改。</span>
                 <span className={s.spacer} />
+                <button
+                  className={rebuildConfirm ? s.btnPrimary : s.btnSm}
+                  disabled={rebuildBusy || (sumGap != null && sumGap.total === 0)}
+                  onClick={rebuildGlobalSummary}
+                  title="把已有章节摘要压成一段全书前情。滚动压缩只处理新增章，历史章从没被压过时这一直是空的"
+                >
+                  {rebuildBusy ? '重建中…' : rebuildConfirm ? '确认覆盖' : '按章节摘要重建'}
+                </button>
                 <button className={s.btnPrimary} disabled={memBusy || memDraft === book.memorySummary} onClick={() => void saveMemory()}>
                   {memBusy ? '保存中…' : '保存摘要'}
                 </button>
@@ -2198,6 +2268,14 @@ export function BookPage({ bookId, accounts, showToast, onBack }: BookPageProps)
                 placeholder="当前剧情走到哪了：主线进度、关键人物处境、悬而未决的冲突……"
                 onChange={e => setMemDraft(e.target.value)}
               />
+              {(rebuildMsg !== '' || book.memoryThroughChapter != null) && (
+                <div className={s.tiny}>
+                  {book.memoryThroughChapter != null
+                    ? `当前摘要已覆盖到第 ${book.memoryThroughChapter} 章。`
+                    : '当前没有「截至章号」——历史章摘要还没被压缩过，全局前情是空的。'}
+                  {rebuildMsg !== '' && ` ${rebuildMsg}`}
+                </div>
+              )}
             </div>
 
             {/* 章节摘要补全：历史章缺摘要 → 「近 3 章摘要」这一层召回永远是空的 */}
