@@ -76,6 +76,41 @@ node scripts/check-repo.cjs --quiet    # 只输出问题
 
 CI 的 `repo-guards` job 跑的就是它。
 
+## dsh-remote-proxy.mjs
+
+让手机 / 平板访问本机 dsh。**不是**把 dsh 绑到 0.0.0.0（那等于把带 bash 的 agent 交给整个网段），而是在本地加一层只改写请求头的反代。
+
+```bash
+# 只在同一 Wi-Fi 下用（最简单）
+node shell/scripts/dsh-remote-proxy.mjs --listen 0.0.0.0 --auth me:密码
+
+# 配合 SSH 隧道用（不暴露任何端口）
+node shell/scripts/dsh-remote-proxy.mjs            # 默认 127.0.0.1:8080
+# 手机侧：ssh -L 8080:127.0.0.1:8080 用户名@电脑IP  然后开 http://127.0.0.1:8080/
+```
+
+手机打开它打印出来的地址即可，**不用抄 token**——代理会自己用 `boot-url.txt` 里的启动 token 换取会话 cookie。
+
+为什么必须多这一层：
+
+1. dsh 只绑 `127.0.0.1`，且 CLI 明确拒绝 `--host 0.0.0.0`（会暴露远程代码执行）。
+2. `/api` 前面有 browser-trust fence：`Host` 必须是 loopback 或 `trustedHosts` 白名单，且 `Origin.host === Host`。直接转发的请求一律 403。
+3. 登录 cookie 的名字是 `dsh-auth-<sha256(authority)>`、签名也绑 authority，隧道域名天然对不上——所以代理把 `Host/Origin/Referer` 一起改回 loopback，dsh 侧零感知。
+
+| 参数 | 说明 |
+|---|---|
+| `--listen` | 默认 `127.0.0.1`；填 `0.0.0.0` 才允许局域网访问 |
+| `--port` | 默认 `8080`，被占用会提示换一个 |
+| `--auth 用户:密码` | Basic Auth；也可用环境变量 `DSH_PROXY_AUTH`，避免密码出现在 `ps` 里 |
+| `--insecure` | 绑 `0.0.0.0` 又不给密码时必须显式加，否则拒绝启动 |
+| `--no-auto-login` | 关掉 token 自动交换，改回手动带 `?token=` |
+| `--inject-css <文件>` | 给页面塞一段自定义样式（手机端微调布局用） |
+| `--boot-url <路径>` | 换一个 home 目录时指定 |
+
+安全性：绑定 `0.0.0.0` 时流量是明文 HTTP，同网段可嗅探；至少开 `--auth`。出门在外优先 SSH 隧道。
+
+手机端体验：dsh 前端只有 `viewport` meta、**没有任何窄屏断点**，所以窄屏上是缩小的桌面布局——看进度、读章节、点体检够用，长文写作不合适。前端带了 `manifest.webmanifest`（`display: fullscreen`），"添加到主屏幕"后可以全屏运行。
+
 ## 冷启动验收
 
 改完模板后必须验：新建一个空 home，把模板放进去，用模板 profile 起一次 dsh，看日志有没有报错。
