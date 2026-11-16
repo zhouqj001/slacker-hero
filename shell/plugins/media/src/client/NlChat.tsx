@@ -99,6 +99,10 @@ export function useNlChat<F>(kind: NlChatKind): NlChat<F> {
     setBusy(false)
     setInput('')
     session.current = { sessionId: null, baseline: 0 }
+    // 句柄在服务端也存了一份（global KV，按 kind 分开）：只清本地 ref 不够，
+    // 下一轮解析会把旧句柄读回来续上，用户以为重开了、模型还背着上一段上下文。
+    // 清句柄是次生动作，失败不影响「重开表单」本身，故不 await、不报错。
+    void apiPostRaw('/api/media/nl/reset', { kind }).catch(() => { /* 清不掉就下次再说 */ })
   }
   const say = (text: string): void => { setTurns(t => [...t, { role: 'assistant', text }]) }
 

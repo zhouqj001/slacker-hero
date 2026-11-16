@@ -38,6 +38,13 @@ import {
   type PlanProposal,
 } from './llm.ts'
 import { buildTalkAskPrompts, type TalkAskSnapshot } from './talk-ask.ts'
+import {
+  DISPATCH_HANDLE_KEY,
+  nlHandleKey,
+  readChatHandle,
+  withChatHandle,
+  withoutChatHandle,
+} from './chat-handle.ts'
 import { createTurnPicker, assistantText } from './ask-turn.ts'
 import { refreshHotspots, scoreHotspot, scoreHotspotsBatch, type Persona } from './topics.ts'
 import { buildStatsSentence, computeStats } from './review.ts'
@@ -2127,9 +2134,15 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
               const created = await ctrl.create({})
               sessionId = created.sessionId
               send({ type: 'session', sessionId })
-              // 会话命名（best-effort）：让用户在会话列表一眼认出这篇稿子
+              // 会话命名（best-effort）：让用户在 dsh 会话列表里认出「这是媒体工作台在写哪篇稿」。
+              // 之前只有文章名，混在会话列表里看不出归属，也没法一眼批量清理生成会话。
+              // 账号在前、文章在后：同一账号的几篇稿会聚在一起。
               try {
-                await ctrl.rename({ sessionId, title: `媒体工作台 · ${article.title.slice(0, 24)}` })
+                const who = account?.displayName?.slice(0, 12)
+                await ctrl.rename({
+                  sessionId,
+                  title: `媒体工作台 · 生成${who ? ` · ${who}` : ''} · ${article.title.slice(0, 20)}`,
+                })
               } catch { /* 命名失败不阻塞写作 */ }
 
               // 2. 提交写作 prompt（system+user 合并为一条；正文必须作为回复输出，禁止动用工具）
@@ -4084,16 +4097,36 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
       }
       const personaNames = [...domain.table('persona').entries()].map(([, v]) => v.name)
       const { system, user } = buildDispatchPrompts(text, PLATFORM_OPTIONS, personaNames)
+      const promptText = [system, '', '---', '', user, '', '【输出要求】只输出一个 JSON 对象作为你的回复；不要写入文件、不要调用任何工具。'].join('\n')
+      // 服务端存的句柄是唯一真相（跨刷新 / 换端都在），客户端带来的只当兜底。
+      // 不清它就每换一次会话框就新开一个 dsh 会话——这正是「一个对话框好几条会话」的来源。
+      const stored = readChatHandle(domain.global.get() as Record<string, unknown>, DISPATCH_HANDLE_KEY)
+      const reuseId = stored?.sessionId
+        ?? (typeof body?.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined)
+      const baseline = stored?.baseline
+        ?? (typeof body?.baseline === 'number' && Number.isFinite(body.baseline) && body.baseline >= 0
+          ? Math.floor(body.baseline)
+          : 0)
+      const askOnce = (sessionId?: string) => askSession(ctrl, {
+        title: '媒体工作台 · 派活解析',
+        prompt: promptText,
+        signal: request.signal,
+        sessionId,
+        baseline: sessionId !== undefined ? baseline : undefined,
+      })
       try {
-        const asked = await askSession(ctrl, {
-          title: '媒体工作台 · 派活解析',
-          prompt: [system, '', '---', '', user, '', '【输出要求】只输出一个 JSON 对象作为你的回复；不要写入文件、不要调用任何工具。'].join('\n'),
-          signal: request.signal,
-          sessionId: typeof body?.sessionId === 'string' && body.sessionId !== '' ? body.sessionId : undefined,
-          baseline: typeof body?.baseline === 'number' && Number.isFinite(body.baseline) && body.baseline >= 0
-            ? Math.floor(body.baseline)
-            : 0,
-        })
+        let asked = await askOnce(reuseId)
+        if (asked.failure !== undefined && reuseId !== undefined && !asked.accepted) {
+          // 句柄可能随 dsh 重启失效：prompt 没被接受就开新会话重试一次
+          asked = await askOnce(undefined)
+        }
+        if (asked.sessionId !== null) {
+          await domain.global.set(withChatHandle(
+            domain.global.get() as Record<string, unknown>,
+            DISPATCH_HANDLE_KEY,
+            { sessionId: asked.sessionId, baseline: asked.baseline },
+          ))
+        }
         // 失败也带回句柄，下一句指令仍在同一会话里
         const handle = { sessionId: asked.sessionId, baseline: asked.baseline }
         if (asked.failure) {
@@ -4124,11 +4157,15 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
   }
 
   // ---------------------------------------------------------- nl parse
+  /** 对话式设置的会话标题后缀：三种解析各开一条会话，标题能直接看出是哪一类。 */
+  const NL_KIND_LABEL: Record<NlParseKind, string> = { account: '建号', persona: '人设', review: '复盘' }
+
   /**
    * POST /api/media/nl/parse — 对话式设置解析（表单的替代形态）。
    * body: { kind: 'account'|'persona'|'review', text, history?, current?, articles?, sessionId?, baseline? }
    * 返回 { fields, question, reason, sessionId, baseline }；fields/question 都为空表示本轮没解析出来。
-   * 会话句柄（sessionId/baseline）原样带回，客户端下轮传回以复用同一个 dsh 会话（否则每轮新建一个会话）。
+   * 会话句柄（sessionId/baseline）服务端持久化在 global KV，key 按 kind 分开；客户端传回的只当兜底。
+   * 要「重新开始」用 POST /nl/reset 清句柄，别指望客户端刷新能清掉。
    */
   const nlParse: ConnectionFetchRoute = {
     path: `${ROUTE_PREFIX}/nl/parse`,
@@ -4164,16 +4201,35 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
         return json({ ok: true, data: { fields: null, question: null, reason: 'NO_LLM' } })
       }
       const { system, user } = buildNlParsePrompts(kind as NlParseKind, text, history, { current, articles })
+      const promptText = [system, '', '---', '', user, '', '【输出要求】只输出一个 JSON 对象作为你的回复；不要写入文件、不要调用任何工具。'].join('\n')
+      const key = nlHandleKey(kind)
+      const stored = readChatHandle(domain.global.get() as Record<string, unknown>, key)
+      const reuseId = stored?.sessionId
+        ?? (typeof body?.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined)
+      const baseline = stored?.baseline
+        ?? (typeof body?.baseline === 'number' && Number.isFinite(body.baseline) && body.baseline >= 0
+          ? Math.floor(body.baseline)
+          : 0)
+      const askOnce = (sessionId?: string) => askSession(ctrl, {
+        title: `媒体工作台 · 对话式设置 · ${NL_KIND_LABEL[kind as NlParseKind]}`,
+        prompt: promptText,
+        signal: request.signal,
+        sessionId,
+        baseline: sessionId !== undefined ? baseline : undefined,
+      })
       try {
-        const asked = await askSession(ctrl, {
-          title: '媒体工作台 · 对话式设置',
-          prompt: [system, '', '---', '', user, '', '【输出要求】只输出一个 JSON 对象作为你的回复；不要写入文件、不要调用任何工具。'].join('\n'),
-          signal: request.signal,
-          sessionId: typeof body?.sessionId === 'string' && body.sessionId !== '' ? body.sessionId : undefined,
-          baseline: typeof body?.baseline === 'number' && Number.isFinite(body.baseline) && body.baseline >= 0
-            ? Math.floor(body.baseline)
-            : 0,
-        })
+        let asked = await askOnce(reuseId)
+        if (asked.failure !== undefined && reuseId !== undefined && !asked.accepted) {
+          // 句柄可能随 dsh 重启失效：prompt 没被接受就开新会话重试一次
+          asked = await askOnce(undefined)
+        }
+        if (asked.sessionId !== null) {
+          await domain.global.set(withChatHandle(
+            domain.global.get() as Record<string, unknown>,
+            key,
+            { sessionId: asked.sessionId, baseline: asked.baseline },
+          ))
+        }
         const handle = { sessionId: asked.sessionId, baseline: asked.baseline }
         if (asked.failure) {
           return json({ ok: true, data: { fields: null, question: null, reason: 'LLM_ERROR', ...handle } })
@@ -4191,6 +4247,30 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
       } catch {
         return json({ ok: true, data: { fields: null, question: null, reason: 'LLM_ERROR' } })
       }
+    },
+  }
+
+  /**
+   * POST /api/media/nl/reset — 结束当前「对话式设置」的 dsh 会话（清服务端句柄）。
+   * body: { kind: 'account'|'persona'|'review' }
+   *
+   * 为什么必须服务端清：句柄现在持久化在 global KV 里，前端 `reset()` 只清自己的
+   * `useRef` 是不够的——下一轮解析照样会把旧句柄读回来续上，用户以为「重新开始」了，
+   * 模型却还背着上一段上下文。
+   */
+  const nlReset: ConnectionFetchRoute = {
+    path: `${ROUTE_PREFIX}/nl/reset`,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const body = await readJson<{ kind?: string }>(request)
+      const kinds: NlParseKind[] = ['account', 'persona', 'review']
+      const kind = body?.kind
+      if (!kind || !kinds.includes(kind as NlParseKind)) {
+        return json({ ok: false, code: 'INVALID_REQUEST', message: 'kind 不合法' }, 400)
+      }
+      await domain.global.set(withoutChatHandle(domain.global.get() as Record<string, unknown>, nlHandleKey(kind)))
+      return json({ ok: true, data: { cleared: true } })
     },
   }
 
@@ -4340,7 +4420,7 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
     stats,
     schedulerGet, schedulerSave, schedulerTick,
     imageGenGet, imageGenSave, imageGenChannelSave, imageGenChannelDelete, videoGenGet, videoGenerate,
-    dispatch, nlParse, feed,
+    dispatch, nlParse, nlReset, feed,
     workspaceGet, workspaceSet, workspaceSync,
     exportFile,
   ]
