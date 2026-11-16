@@ -18,6 +18,7 @@ import {
   type MediaDomain,
 } from './domain.ts'
 import type { MediaConfig } from './config.ts'
+import { preservedAccountState } from './account-state.ts'
 import { gatePlanRun } from './plan-policy.ts'
 import { countSuccessIn, todayRange } from './publish-count.ts'
 import {
@@ -3049,7 +3050,10 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
         toDelete.push(id)
       }
       for (const id of toDelete) await domain.table('plan').delete(id)
-      await domain.table('account').put(accountId, { ...account, cadence })
+      // 用 update 的函数式写法，不要拿本路由开头读到的 account 快照 put 回去：
+      // 那快照可能已经过期（这段时间里对话刚把 planChat 写进去），put 会把它抹掉，
+      // 下一次排期就莫名其妙开一个新会话。
+      await domain.table('account').update(accountId, (cur) => ({ ...cur, cadence }))
       const removed = new Set(toDelete)
       const taken = new Set<string>()
       for (const [, row] of domain.table('plan').entries()) {
@@ -3296,10 +3300,10 @@ export function mediaRoutes(domain: MediaDomain, ctx: Context, config: MediaConf
         dailyLimit: body.dailyLimit ?? existing?.dailyLimit ?? config.publish.dailyLimitPerAccount,
         lastLoginCheckAt: existing?.lastLoginCheckAt ?? null,
         createdAt: existing?.createdAt ?? Date.now(),
-        // 重存（如设发布目标）不能把已采集的账号概况丢掉
-        ...(existing?.profile ? { profile: existing.profile } : {}),
-        // 对话排期的会话句柄是服务端状态，重存账号不能丢
-        ...(existing?.planChat ? { planChat: existing.planChat } : {}),
+        // 重存（如设发布目标）不能把服务端维护的状态丢掉：采集到的概况、
+        // 两个 dsh 会话句柄（planChat 排期 / talkChat 问诊）。
+        // 漏掉句柄的后果是静默的——下次对话以为没有会话，重新开一个，dsh 列表里多一条。
+        ...preservedAccountState(existing),
         ...(cadence ? { cadence } : {}),
         ...(pillars ? { pillars } : {}),
       }
