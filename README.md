@@ -91,6 +91,9 @@ cd shell && cargo build --release   # 生产构建
 
 详细文档见 [`SHELL_README.md`](./SHELL_README.md)。
 
+**换电脑 / 新机恢复**：见 [`docs/NEW_MACHINE_SETUP.md`](./docs/NEW_MACHINE_SETUP.md)
+（含 Linux / Windows / macOS 三平台的工具链、启动步骤，以及业务数据备份包的解包与路径修正）。
+
 ---
 
 ## 目录结构
